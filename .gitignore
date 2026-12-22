@@ -1,0 +1,49 @@
+# Entorno virtual Python / uv
+.venv/
+venv/
+env/
+
+# Cachés de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Archivos temporales de Office / Excel
+~$*.xlsx
+~$*.xls
+~$*.docx
+.~lock.*
+
+# Sistema operativo / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Logs y temporales
+*.log
+*.tmp
+
+# Artefactos generados por el pipeline (se regeneran ejecutando los scripts)
+data/silver/
+data/gold/
+data/qa/
+outputs/
+
+# ==============================================================================
+# PRIVACIDAD / PII (IMPORTANTE antes de hacer push a un repositorio PÚBLICO)
+# Los archivos de `data/raw/` incluyen nombres, correos `@uni.pe`, códigos UNI,
+# celulares, enlaces a Drive y DNIs de docentes.
+# - Si el repositorio es PRIVADO del equipo, deja las siguientes líneas comentadas.
+# - Si el repositorio es PÚBLICO, descomenta `data/raw/` y comparte los datos por
+#   un canal interno seguro.
+# ==============================================================================
+# data/raw/
+# inputs_futuros/*.xlsx
+# inputs_futuros/*.xls
+# inputs_futuros/*.pdf

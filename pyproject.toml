@@ -1,0 +1,15 @@
+[project]
+name = "tefiis-proyecciones"
+version = "0.1.0"
+description = "Pipeline ETL y limpieza de datos para proyecciones FIIS-UNI (Verano 26-3)"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.2",
+    "pyarrow>=17.0",
+    "openpyxl>=3.1",
+    "xlrd>=2.0.1",
+    "pypdf>=5.0",
+]
+
+[tool.uv]
+package = false
