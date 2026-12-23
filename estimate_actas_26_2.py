@@ -1,5 +1,5 @@
 """Estimación estadística individualizada por curso y sección de actas 2026-2,
-integrando el **efecto del profesor** (clasificación jerárquica Empirical Bayes).
+integrando el **efecto del profesor** (Two-Way Fixed Effects Huber-IRLS Ridge — Opción A).
 
 Salidas principales:
 - `outputs/docentes/perfil_docentes.csv` (.parquet)
@@ -25,6 +25,8 @@ import config
 from src.model_docentes import (
     backtest_professor_effect_26_1,
     fit_professor_model,
+    fit_residual_gbdt,
+    predict_residual_gbdt,
     score_section_professors,
 )
 from src.utils_normalize import save_table
@@ -97,8 +99,10 @@ def _write_docentes_report(
     ]
 
     bp = bt["baseline_pct_desa"]
+    lp = bt.get("lineal_pct_desa", {})
     dp = bt["con_docente_pct_desa"]
     bc = bt["baseline_conteo"]
+    lc = bt.get("lineal_conteo", {})
     dc = bt["con_docente_conteo"]
     hbp = bt.get("con_hist_baseline_pct", {})
     hdp = bt.get("con_hist_docente_pct", {})
@@ -106,8 +110,8 @@ def _write_docentes_report(
     lines = [
         "# Clasificación y Efecto Docente — FIIS-UNI (2024-1 a 2026-1 → 2026-2)",
         "",
-        "> **Metodología:** Modelo de **Efectos Fijos Conjuntos Regularizados (Two-Way Fixed Effects Ridge)**: `pct_desa = μ + α_c (curso) + β_j (docente) + τ_t (ciclo) + γ_{j,c} (interacción)`.",
-        f"> Parámetros: `λ_curso={config.DOCENTE_TWOWAY_LAM_CURSO}`, `λ_docente={config.DOCENTE_TWOWAY_LAM_DOCENTE}`, `λ_periodo={config.DOCENTE_TWOWAY_LAM_PERIODO}`, `λ_interacción={config.DOCENTE_TWOWAY_LAM_INTERACCION}`, `balance_power={config.DOCENTE_TWOWAY_BALANCE_POWER}`, `decay={config.DOCENTE_DECAY_RECENCIA}`, bonus docente nuevo `={config.DOCENTE_BONUS_NUEVO:+.3f}`, 1ra vez en curso `={config.DOCENTE_BONUS_PRIMERA_VEZ_CURSO:+.3f}`.",
+        "> **Metodología:** Modelo híbrido **Two-Way Fixed Effects Huber-IRLS Ridge (Opción A) + GBDT Residual regularizado (Upgrade 2)**: `pct_desa = μ + α_c (curso) + β_j (docente) + τ_t (ciclo) + γ_{j,c} (interacción) + g_GBDT(x)`.",
+        f"> Parámetros: `λ_curso={config.DOCENTE_TWOWAY_LAM_CURSO}`, `λ_docente={config.DOCENTE_TWOWAY_LAM_DOCENTE}`, `λ_periodo={config.DOCENTE_TWOWAY_LAM_PERIODO}`, `λ_interacción={config.DOCENTE_TWOWAY_LAM_INTERACCION}`, `huber_delta={config.DOCENTE_TWOWAY_HUBER_DELTA}`, `GBDT(trees={config.DOCENTE_GBDT_N_TREES}, lr={config.DOCENTE_GBDT_LR}, l2={config.DOCENTE_GBDT_L2}, clip=±{config.DOCENTE_GBDT_CLIP*100:.0f}pp)`, `decay={config.DOCENTE_DECAY_RECENCIA}`, bonus nuevo `={config.DOCENTE_BONUS_NUEVO:+.3f}`, 1ra vez `={config.DOCENTE_BONUS_PRIMERA_VEZ_CURSO:+.3f}`.",
         "",
         "## 1. Resumen de Clasificación",
         "",
@@ -122,7 +126,8 @@ def _write_docentes_report(
         "| Modelo | MAE `% desa` | RMSE `% desa` | R² `% desa` | MAE `# desap` | RMSE `# desap` | R² `# desap` |",
         "|---|---:|---:|---:|---:|---:|---:|",
         f"| Baseline (solo curso) | {bp['mae']*100:.2f} pp | {bp['rmse']*100:.2f} pp | {bp['r2']:.4f} | {bc['mae']:.2f} | {bc['rmse']:.2f} | {bc['r2']:.4f} |",
-        f"| **Curso + Efecto Docente** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
+        f"| Opción A (Two-Way Huber-IRLS) | {lp.get('mae', dp['mae'])*100:.2f} pp | {lp.get('rmse', dp['rmse'])*100:.2f} pp | {lp.get('r2', dp['r2']):.4f} | {lc.get('mae', dc['mae']):.2f} | {lc.get('rmse', dc['rmse']):.2f} | {lc.get('r2', dc['r2']):.4f} |",
+        f"| **Opción A + GBDT Residual (Prod.)** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
     ]
     if hbp and hdp:
         lines.extend([
@@ -217,11 +222,12 @@ def main() -> None:
         else {}
     )
 
-    # 2. Entrenar modelo conjunto Two-Way Fixed Effects (<= 26-1, regulares) + backtest <= 25-2 -> 26-1
+    # 2. Entrenar modelo conjunto Two-Way Huber-IRLS + GBDT Residual (<= 26-1) + backtest <= 25-2 -> 26-1
     perfil_doc, perfil_dc, perfil_cursos = fit_professor_model(
         doc_actas, max_periodo_ord=261, solo_regulares=True
     )
-    bt_doc = backtest_professor_effect_26_1(doc_actas)
+    gbdt_resid = fit_residual_gbdt(doc_actas, dim, max_periodo_ord=261)
+    bt_doc = backtest_professor_effect_26_1(doc_actas, dim_cursos=dim)
 
     perfil_doc.to_parquet(DOC_OUT_DIR / "perfil_docentes.parquet", index=False)
     perfil_doc.to_csv(DOC_OUT_DIR / "perfil_docentes.csv", index=False, encoding="utf-8-sig")
@@ -422,8 +428,18 @@ def main() -> None:
     sec_merged["tiene_carga"] = sec_merged["tiene_carga"].fillna(False).astype(bool)
     sec_merged["es_placeholder"] = sec_merged["es_placeholder"].fillna(False).astype(bool)
     sec_scored = score_section_professors(sec_merged, perfil_doc, perfil_dc, perfil_cursos)
+    # Predicción base Opción A para alimentar al corrector no lineal GBDT residual (Upgrade 2)
+    sec_scored["p_desa_base_tmp"] = sec_scored["codcur"].map(base_map["p_desa_base"].to_dict()).fillna(0.15)
+    sec_scored["p_ret_base_tmp"] = sec_scored["codcur"].map(base_map["p_ret_base"].to_dict()).fillna(0.03)
+    p_int_vec = sec_scored["dificultad_curso_intrinseca"].fillna(sec_scored["p_desa_base_tmp"]).values
+    sec_scored["pred_base"] = np.clip(
+        p_int_vec + sec_scored["efecto_docente_aplicado"].values,
+        0.0,
+        1.0 - sec_scored["p_ret_base_tmp"].values,
+    )
+    sec_scored["ajuste_no_lineal_gbdt"] = predict_residual_gbdt(gbdt_resid, sec_scored, dim)
 
-    # 5. Calcular estimación por sección CON y SIN efecto docente
+    # 5. Calcular estimación por sección CON y SIN efecto docente (+ ajuste no lineal GBDT)
     sec_rows = []
     for _, sr in sec_scored.iterrows():
         cod = sr["codcur"]
@@ -434,6 +450,7 @@ def main() -> None:
         p_d_int = float(sr["dificultad_curso_intrinseca"]) if pd.notna(sr["dificultad_curso_intrinseca"]) else p_d_base
         std_s = float(er["std_aprob_secciones"])
         eff = float(sr["efecto_docente_aplicado"])
+        adj_nl = float(sr["ajuste_no_lineal_gbdt"])
         estado_doc = str(sr["estado_docente"])
 
         # Sin docente (baseline curso)
@@ -442,8 +459,8 @@ def main() -> None:
         if r_s + d_sin > m_s:
             d_sin = max(0, m_s - r_s)
 
-        # Con docente (usando dificultad intrínseca pura del curso μ + α_c + efecto docente)
-        p_d_adj = float(np.clip(p_d_int + eff, 0.0, 1.0 - p_r))
+        # Con docente + ajuste no lineal GBDT (Opción A + Upgrade 2)
+        p_d_adj = float(np.clip(p_d_int + eff + adj_nl, 0.0, 1.0 - p_r))
         d_con = int(round(m_s * p_d_adj))
         if r_s + d_con > m_s:
             d_con = max(0, m_s - r_s)
@@ -471,6 +488,7 @@ def main() -> None:
                 "indice_dificultad_docente": sr["indice_dificultad_docente"],
                 "n_secciones_doc_en_curso": int(sr["n_secciones_doc_en_curso"]),
                 "efecto_docente_aplicado": round(eff, 4),
+                "ajuste_no_lineal_gbdt": round(adj_nl, 4),
                 "est_retiros_p50": r_s,
                 "est_desa_sin_docente": d_sin,
                 "est_aprobados_p50": a_con,
@@ -574,9 +592,39 @@ def main() -> None:
     df_est = df_est.drop(columns=["p_ret_base", "p_desa_base", "std_desa_ciclo", "est_desa_p10_sum", "est_desa_p90_sum"])
     df_est = df_est.sort_values("est_desaprobados_p50", ascending=False).reset_index(drop=True)
 
-    # Añadir perfil de dificultad a nivel sección
+    # Orden ejecutivo en estimado por curso: identificación + matriculados + resultados finales primero, luego parámetros
+    lead_cols_cur = [
+        "periodo", "codcur", "nombre_curso", "matriculados_26_2",
+        "est_desaprobados_p50", "est_pct_desa",
+        "est_aprobados_p50", "est_pct_aprob",
+        "est_retiros_p50", "est_pct_retiro",
+        "est_desa_p10", "est_desa_p90", "est_aprob_p10", "est_aprob_p90",
+        "perfil_dificultad", "categoria_curso_intrinseca", "dificultad_curso_intrinseca",
+        "est_desa_sin_docente_p50", "delta_efecto_docente", "efecto_docente_ponderado",
+    ]
+    ordered_cols_cur = [c for c in lead_cols_cur if c in df_est.columns] + [
+        c for c in df_est.columns if c not in lead_cols_cur
+    ]
+    df_est = df_est[ordered_cols_cur].copy()
+
+    # Añadir perfil de dificultad a nivel sección y reordenar columnas con resultados al inicio
     perf_map = df_est.set_index("codcur")["perfil_dificultad"].to_dict()
     df_est_sec["perfil_dificultad"] = df_est_sec["codcur"].map(perf_map)
+    lead_cols_sec = [
+        "periodo", "codcur", "nombre_curso", "seccion", "vacantes", "matriculados",
+        "est_desaprobados_p50", "est_pct_desa",
+        "est_aprobados_p50", "est_pct_aprob",
+        "est_retiros_p50",
+        "est_desa_p10", "est_desa_p90",
+        "perfil_dificultad",
+        "docente_canonico", "categoria_docente_puro", "categoria_docente", "estado_docente",
+        "efecto_docente_aplicado", "ajuste_no_lineal_gbdt", "est_desa_sin_docente", "delta_docente",
+        "dificultad_curso_intrinseca", "categoria_curso_intrinseca",
+    ]
+    ordered_cols_sec = [c for c in lead_cols_sec if c in df_est_sec.columns] + [
+        c for c in df_est_sec.columns if c not in lead_cols_sec
+    ]
+    df_est_sec = df_est_sec[ordered_cols_sec].copy()
 
     # 7. Tabla Gold `features_verano_26_3_base` lista para el censo 26-3
     aprob_262_map = df_est.set_index("codcur")["est_aprobados_p50"].to_dict()
@@ -642,8 +690,8 @@ def main() -> None:
     lines = [
         "# Estimación de Actas Finales `2026-2` (Curso + Efecto Docente)",
         "",
-        "> **Base:** `REPORTE DE VACANTES 2026-2.md` (`24/09/2026`: **154 cursos / 377 secciones / 11,505 matrículas-curso / 1,854 alumnos únicos**).  ",
-        "> **Efecto profesor:** Clasificación jerárquica *Empirical Bayes* (`data/raw/cargas-horarias/` `24-1..26-2`) integrada sección por sección antes de consolidar a curso.  ",
+        "> **Base:** `vacantes_2026-2_consolidado.md` (`24/09/2026`: **154 cursos / 377 secciones / 11,505 matrículas-curso / 1,854 alumnos únicos**).  ",
+        "> **Efecto profesor:** Modelo híbrido **Two-Way Fixed Effects Huber-IRLS Ridge (Opción A) + GBDT Residual (Upgrade 2)** (`data/raw/cargas_horarias/` `24-1..26-2`) integrado sección por sección con peso estricto por alumnos antes de consolidar a curso.  ",
         f"> **Validación `<=25-2 → 26-1`:** MAE `% desap` `{bp['mae']*100:.2f} pp` (solo curso) → **`{dp['mae']*100:.2f} pp`** (con docente) | R² `{bp['r2']:.4f}` → **`{dp['r2']:.4f}`**.",
         "",
         "## 1. Totales Proyectados `2026-2`",

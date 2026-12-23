@@ -58,7 +58,7 @@ def parse_forms_verano_25_3(
     path: Path = config.FILE_FORMS_25_3, periodo: str = "25-3"
 ) -> pd.DataFrame:
     """
-    Parsea la hoja maestra `Respuestas de formulario 1` de `MATRICULA VERANO 25-3 (respuestas).xlsx`
+    Parsea la hoja maestra `Respuestas de formulario 1` de `forms_matricula_verano_2025-3.xlsx`
     y explota las solicitudes a formato largo (1 fila = 1 alumno × 1 curso solicitado).
     """
     wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
@@ -134,7 +134,7 @@ def parse_matriculados_verano_25_3(
     path: Path = config.FILE_MATRICULADOS_25_3, periodo: str = "25-3"
 ) -> tuple[pd.DataFrame, list[str]]:
     """
-    Parsea `REPORTE DE ALUMNOS MATRICULADOS 2025-3.xlsx` explotando los 172 alumnos
+    Parsea `alumnos_matriculados_2025-3_snapshot.xlsx` explotando los 172 alumnos
     con 2 cursos en la misma celda. Retorna (df_largo, lista_unparsed).
     """
     wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
@@ -182,7 +182,7 @@ def parse_matriculados_verano_25_3(
 def parse_prioridad_verano_25_3(
     path: Path = config.FILE_PRIORIDAD_25_3, periodo: str = "25-3"
 ) -> pd.DataFrame:
-    """Parsea las 23 hojas de `PRIORIDAD MATRÍCULA VERANO.xlsx` detectando bloques verticales."""
+    """Parsea las 23 hojas de `prioridad_matricula_verano_2025-3.xlsx` detectando bloques verticales."""
     wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
     records: list[dict[str, object]] = []
 

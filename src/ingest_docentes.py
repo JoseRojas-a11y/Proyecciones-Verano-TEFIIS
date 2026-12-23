@@ -1,4 +1,4 @@
-"""Ingesta unificada de cargas horarias (`data/raw/cargas-horarias/`) y resolución de identidad docente.
+"""Ingesta unificada de cargas horarias (`data/raw/cargas_horarias/`) y resolución de identidad docente.
 
 Produce dos tablas limpias:
 - `fact_carga_docentes`: granularidad `(periodo, codcur, seccion)` con `docente_id`,
@@ -259,7 +259,7 @@ def ingest_cargas_docentes(
     df_actas_sec: Optional[pd.DataFrame] = None,
 ) -> dict[str, pd.DataFrame]:
     """
-    Lee todos los archivos de `data/raw/cargas-horarias/` (incluyendo subcarpetas por periodo),
+    Lee todos los archivos de `data/raw/cargas_horarias/` (incluyendo subcarpetas por periodo),
     resuelve docente principal e identidad, y opcionalmente cruza con `df_actas_sec`.
     """
     if not cargas_dir.exists():
@@ -271,7 +271,7 @@ def ingest_cargas_docentes(
     # Agrupar archivos por periodo (busca recursivamente en subcarpetas por periodo)
     files_by_period: dict[str, list[Path]] = defaultdict(list)
     for path in sorted(cargas_dir.rglob("*.xlsx")):
-        if path.name.startswith("~$"):
+        if path.name.startswith("~$") or "siga_oera" in path.name.lower():
             continue
         per = norm_periodo(path.parent.name) or norm_periodo(path.name)
         if not per:
@@ -280,8 +280,8 @@ def ingest_cargas_docentes(
 
     all_blocks: list[dict[str, object]] = []
     for per, paths in sorted(files_by_period.items(), key=lambda kv: periodo_sort_key(kv[0])):
-        # Ordenar para que 'Oficial.xlsx' (sin espacio antes de .xlsx) vaya primero
-        paths_sorted = sorted(paths, key=lambda p: (p.name.endswith(" .xlsx"), p.name))
+        # Ordenar para que el archivo oficial con DNI vaya primero (antes de 'sin_dni')
+        paths_sorted = sorted(paths, key=lambda p: ("sin_dni" in p.name.lower(), p.name))
         seen_keys: set[tuple[str, str, str]] = set()
         for path in paths_sorted:
             blocks = _parse_single_carga(path, per)

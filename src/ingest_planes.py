@@ -1,4 +1,4 @@
-"""Parser unificado de planes de estudio y tablas de equivalencias (`data/raw/planes_de_estudio/`).
+"""Parser unificado de planes de estudio y tablas de equivalencias (`data/raw/planes_estudio/`).
 
 Extrae:
 - `dim_planes_estudio`: cursos obligatorios, electivos y extracurriculares de `I1`, `I2`, `I3` e `I4`.
@@ -247,7 +247,7 @@ def _parse_plan_i4(csv_path: Path) -> list[dict[str, object]]:
                 "prereq_1": _clean_code(str(r["prereq_1"])) if pd.notna(r["prereq_1"]) else None,
                 "prereq_2": _clean_code(str(r["prereq_2"])) if pd.notna(r["prereq_2"]) else None,
                 "area": str(r["area"]).strip() if pd.notna(r["area"]) else None,
-                "fuente": "PLAN DE ESTUDIOS DE INTELIGENCIA ARTIFICIAL.pdf (transcrito)",
+                "fuente": "plan_estudios_2026_i4_ia.pdf (transcrito)",
             }
         )
     return rows
@@ -397,7 +397,7 @@ def _apply_plan_code_corrections(
                     "nombre_nuevo": new_nom,
                     "nombre_antiguo": old_nom,
                     "es_compuesta": False,
-                    "fuente": "CONSIDERACIONES_CAMBIOS_NO_DOCUMENTADOS.md",
+                    "fuente": "docs/cambios_curriculares_no_documentados.md",
                 }
             )
             cleaned_rows.append(row)
@@ -475,7 +475,7 @@ def ingest_planes_estudio(planes_dir: Path = config.PLANES_DIR) -> dict[str, pd.
     if pdf_i3:
         plan_rows.extend(_parse_plan_i3(pdf_i3))
 
-    csv_i4 = planes_dir / "plan_i4_ia_transcrito.csv"
+    csv_i4 = config.FILE_PLAN_I4_CSV
     if csv_i4.exists():
         plan_rows.extend(_parse_plan_i4(csv_i4))
 

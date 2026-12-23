@@ -3,7 +3,7 @@
 Uso:
     uv run python run_etl.py
 
-Al añadir futuramente las actas de 26-2 (en `data/raw/REPORTE DE APROBADOS POR PERIODO ACADEMICO/26-2/`)
+Al añadir futuramente las actas de 26-2 (en `data/raw/actas_dirce/26-2/`)
 o el sondeo 26-3 (en `inputs_futuros/`), basta con volver a ejecutar este comando.
 """
 

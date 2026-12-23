@@ -25,7 +25,7 @@ def parse_vacantes_26_2(
     md_path: Path = config.FILE_VACANTES_26_2_MD,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Parsea `REPORTE DE VACANTES 2026-II.md`, desduplica las 19 secciones duplicadas
+    Parsea `vacantes_2026-2_consolidado.md`, desduplica las 24 secciones duplicadas
     y extrae el resumen de alumnos únicos por especialidad.
 
     Retorna: (df_vacantes_dedup, df_duplicados_qa, df_resumen_esp)
@@ -102,7 +102,7 @@ def parse_vacantes_26_2(
 def parse_vacantes_25_2_pdf(
     pdf_path: Path = config.FILE_VACANTES_25_2_PDF,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Parsea `25-2/REPORTE ALUMNOS MATRICULADOS.pdf` (vacantes, matriculados, retiros, SISEVA)."""
+    """Parsea `vacantes_matriculados_2025-2.pdf` (vacantes, matriculados, retiros, SISEVA)."""
     reader = pypdf.PdfReader(str(pdf_path))
     text = "\n".join(page.extract_text() or "" for page in reader.pages)
 
@@ -158,7 +158,7 @@ def parse_carga_25_3(
     oera_path: Path = config.FILE_OERA_25_3,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Parsea `CARGA HORARIA CONSOLIDADA 2025- III.xlsx` y valida contra `SIGA - OERA`.
+    Parsea `carga_horaria_2025-3_consolidada.xlsx` y valida contra `horarios_siga_oera_2025-3.xlsx`.
     Retorna: (df_vacantes_25_3, df_horarios_25_3)
     """
     wb = openpyxl.load_workbook(str(carga_path), data_only=True)
@@ -235,7 +235,7 @@ def parse_carga_25_3(
 
 
 def parse_carga_25_2(carga_path: Path = config.FILE_CARGA_25_2) -> pd.DataFrame:
-    """Parsea `CARGA OFICIAL 25-2.xlsx` a tabla de horarios limpia."""
+    """Parsea `carga_horaria_2025-2_oficial.xlsx` a tabla de horarios limpia."""
     wb = openpyxl.load_workbook(str(carga_path), data_only=True, read_only=True)
     ws = wb["Hoja1"]
     rows: list[dict[str, object]] = []

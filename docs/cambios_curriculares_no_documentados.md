@@ -1,6 +1,6 @@
 # Consideraciones de Cambios Curriculares No Documentados (FIIS-UNI)
 
-Este documento registra cambios académicos y curriculares **vigentes en la operación real de la FIIS-UNI** que **no figuran actualizados en los PDFs oficiales de planes de estudio** (`data/raw/planes_de_estudio/`) ni en las tablas de equivalencias formales.
+Este documento registra cambios académicos y curriculares **vigentes en la operación real de la FIIS-UNI** que **no figuran actualizados en los PDFs oficiales de planes de estudio** (`data/raw/planes_estudio/`) ni en las tablas de equivalencias formales.
 
 Su propósito es servir como **fuente de verdad complementaria** para el pipeline ETL (`run_etl.py`), la estimación de actas (`estimate_actas_26_2.py`) y los modelos de proyección de demanda de **Verano 26-3**.
 
@@ -13,7 +13,7 @@ Su propósito es servir como **fuente de verdad complementaria** para el pipelin
 | `CND-001` | `I3` (Software) | `SW601` (*Ética en la Ingeniería de Software*) | **Eliminación total** | Definitiva (nunca se dictó) | Excluir de universo candidato; demanda estructural = `0`. |
 | `CND-002` | `I3` (Software) | `SW401` → `SI405` (*Modelado Conceptual de Datos*) | **Eliminación + Reemplazo por curso común** | Último ciclo de `SW401`: **`25-2`**. Reemplazo activo desde **`26-1`**. | `SW401` pasa a inactivo (`0` demanda); **`SI405`** absorbe cohorte `I3` (`ciclo_i3 = 4`) y eleva su demanda potencial de verano. |
 
-> **Nota de trazabilidad (errata de imprenta ya corregida en ETL):** Adicionalmente, en el PDF oficial de `I3` (`PLAN-ESTUDIOS ING SOFTWARE_COMPLETO.pdf`, p. 21), el curso de 6to ciclo *Investigación de Operaciones* figura impreso erróneamente como `SI605` (código que en DIRCE corresponde a *Arquitectura Empresarial* de `I2`) en lugar de `SI501`. Esta errata ya está corregida automáticamente vía `PLAN_CODE_CORRECTIONS` en [config.py](config.py).
+> **Nota de trazabilidad (errata de imprenta ya corregida en ETL):** Adicionalmente, en el PDF oficial de `I3` (`plan_estudios_2026_i3_software.pdf`, p. 21), el curso de 6to ciclo *Investigación de Operaciones* figura impreso erróneamente como `SI605` (código que en DIRCE corresponde a *Arquitectura Empresarial* de `I2`) en lugar de `SI501`. Esta errata ya está corregida automáticamente vía `PLAN_CODE_CORRECTIONS` en [config.py](../config.py).
 
 ---
 

@@ -1,4 +1,4 @@
-"""Modelo de Efectos Fijos Conjuntos Regularizados (Two-Way Fixed Effects Ridge)
+"""Modelo de Efectos Fijos Conjuntos Robusto (Two-Way Fixed Effects Huber-IRLS Ridge — Opción A)
 para separar explícitamente la **dificultad intrínseca del curso** (α_c)
 de la **exigencia intrínseca del profesor** (β_j), el efecto ciclo (τ_t)
 y la interacción específica docente × curso (γ_{j,c}).
@@ -6,13 +6,15 @@ y la interacción específica docente × curso (γ_{j,c}).
 Ecuación:
     pct_desa_{j,c,t} = μ + α_c + β_j + τ_t + γ_{j,c} + ε_{j,c,t}
 
-Ventajas frente a la estimación en 1 paso:
-1. Aísla la dificultad real del curso (μ + α_c) sin que un colega outlier
-   (ultra-accesible o ultra-estricto) distorsione la referencia del curso.
-2. Usa ponderación balanceada por curso (n_secciones_doc_curso^{-p}) para que
-   un profesor con muchas secciones en un curso difícil no pierda su perfil real
-   en otros cursos.
-3. Entrega doble clasificación explícita: `categoria_curso_intrinseca` (curso)
+Ventajas (Opción A):
+1. Regresión robusta Huber IRLS en Etapa 1: amortigua secciones atípicas extremas
+   (|residuo| > δ) para que no distorsionen la dificultad intrínseca del curso (μ + α_c)
+   ni afecten a otros profesores.
+2. Ponderación estricta por cantidad de alumnos (w = w_recencia × matriculados) en Etapa 1,
+   evitando amplificar secciones pequeñas.
+3. Etapa 2 con pesos reales preserva la interacción específica γ_{j,c} cuando un docente
+   extremo vuelve a dictar el mismo curso.
+4. Entrega doble clasificación explícita: `categoria_curso_intrinseca` (curso)
    y `categoria_docente` (profesor puro).
 
 Reglas para secciones objetivo (`26-2`):
@@ -62,9 +64,10 @@ def _solve_twoway_ridge(
     lam_t: float,
     lam_jc: float,
     decay: float,
-    balance_power: float,
+    huber_delta: float,
+    n_irls: int,
 ) -> tuple[float, dict[str, float], dict[str, float], dict[str, float], dict[tuple[str, str], float], pd.DataFrame]:
-    """Resuelve simultáneamente μ + α_c + β_j + τ_t (Etapa 1) y γ_{j,c} (Etapa 2)."""
+    """Resuelve simultáneamente μ + α_c + β_j + τ_t con Huber IRLS (Etapa 1) y γ_{j,c} (Etapa 2)."""
     work = df.copy()
     y = work["pct_desa_sec"].astype(float).values
     n = work["matriculados"].astype(float).values
@@ -73,11 +76,8 @@ def _solve_twoway_ridge(
     per_rank = {p: len(periodos_ord) - 1 - i for i, p in enumerate(periodos_ord)}
     w_rec = work["periodo_ord"].map(lambda p: decay ** per_rank[p]).values
 
-    # Ponderación balanceada por curso para estimar β_j sin sesgo por concentración en un solo curso
-    jc_counts = work.groupby(["docente_id", "codcur"])["seccion"].transform("count").values.astype(float)
-    w_bal = jc_counts ** (-balance_power)
-    w_stage1 = w_rec * n * w_bal
-    w_full = w_rec * n
+    # Ponderación estricta por cantidad de alumnos y recencia (Opción A)
+    w_base = w_rec * n
 
     courses = sorted(work["codcur"].unique())
     profs = sorted(work["docente_id"].unique())
@@ -100,9 +100,18 @@ def _solve_twoway_ridge(
     P[1 : 1 + nc] = lam_c
     P[1 + nc : 1 + nc + nj] = lam_j
     P[1 + nc + nj :] = lam_t
+    P_mat = np.diag(P)
 
-    Xw = X * w_stage1[:, None]
-    theta = np.linalg.solve(Xw.T @ X + np.diag(P), Xw.T @ y)
+    # Etapa 1 robusta: Huber IRLS para amortiguar secciones extremas sin eliminarlas
+    w_rob = w_base.copy()
+    theta = np.zeros(dim, dtype=float)
+    for _ in range(n_irls):
+        Xw = X * w_rob[:, None]
+        theta = np.linalg.solve(Xw.T @ X + P_mat, Xw.T @ y)
+        resid = y - (X @ theta)
+        abs_r = np.abs(resid)
+        huber_scale = np.where(abs_r <= huber_delta, 1.0, huber_delta / np.maximum(abs_r, 1e-6))
+        w_rob = w_base * huber_scale
 
     mu = float(theta[0])
     alpha = {c: float(theta[1 + c_idx[c]]) for c in courses}
@@ -116,9 +125,9 @@ def _solve_twoway_ridge(
     tau = {t: v - t_mean for t, v in tau.items()}
     mu = mu + b_mean + t_mean
 
-    # Etapa 2: interacción específica docente × curso γ_{j,c} sobre residuos de Etapa 1
-    work["w_comb"] = w_full
-    work["w_bal"] = w_stage1
+    # Etapa 2: interacción específica docente × curso γ_{j,c} sobre pesos reales (sin recortar Huber)
+    work["w_comb"] = w_base
+    work["w_huber"] = w_rob
     work["p_curso_intrinseco"] = work["codcur"].map(lambda c: float(np.clip(mu + alpha[c], 0.0, 1.0)))
     work["beta_docente"] = work["docente_id"].map(beta)
     work["tau_periodo"] = work["periodo"].map(tau)
@@ -143,10 +152,11 @@ def fit_professor_model(
     lam_t: float = config.DOCENTE_TWOWAY_LAM_PERIODO,
     lam_jc: float = config.DOCENTE_TWOWAY_LAM_INTERACCION,
     decay: float = config.DOCENTE_DECAY_RECENCIA,
-    balance_power: float = config.DOCENTE_TWOWAY_BALANCE_POWER,
+    huber_delta: float = config.DOCENTE_TWOWAY_HUBER_DELTA,
+    n_irls: int = config.DOCENTE_TWOWAY_N_IRLS,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Entrena el modelo conjunto Two-Way Fixed Effects sin fuga temporal.
+    Entrena el modelo conjunto Two-Way Fixed Effects Huber-IRLS (Opción A) sin fuga temporal.
 
     Retorna:
       - `perfil_docentes`: efecto puro β_j por profesor (independiente de dificultad del curso).
@@ -173,7 +183,8 @@ def fit_professor_model(
         lam_t=lam_t,
         lam_jc=lam_jc,
         decay=decay,
-        balance_power=balance_power,
+        huber_delta=huber_delta,
+        n_irls=n_irls,
     )
 
     # Tabla 0: Dificultad intrínseca pura por curso (μ + α_c)
@@ -210,11 +221,10 @@ def fit_professor_model(
     global_rows: list[dict[str, object]] = []
     for doc_id, grp in work.groupby("docente_id"):
         w = grp["w_comb"].values
-        w_bal = grp["w_bal"].values
         mat_sum = float(grp["matriculados"].sum())
         w_sum = float(w.sum())
         efecto_global = float(beta[doc_id])
-        delta_raw_bal = float(np.average(grp["delta_vs_curso_puro"].values, weights=w_bal))
+        delta_raw_w = float(np.average(grp["delta_vs_curso_puro"].values, weights=w))
         pct_desa_prom = float(np.average(grp["pct_desa_sec"].values, weights=w))
         pct_aprob_prom = float(np.average(grp["pct_aprob_sec"].values, weights=w))
         dif_cursos_prom = float(np.average(grp["p_curso_intrinseco"].values, weights=w))
@@ -235,7 +245,7 @@ def fit_professor_model(
                 "pct_aprob_raw_prom": round(pct_aprob_prom, 4),
                 "pct_desa_raw_prom": round(pct_desa_prom, 4),
                 "dificultad_cursos_dictados_prom": round(dif_cursos_prom, 4),
-                "delta_desa_raw": round(delta_raw_bal, 4),
+                "delta_desa_raw": round(delta_raw_w, 4),
                 "efecto_docente_global": round(efecto_global, 4),
                 "std_residuo_docente": round(std_res, 4),
                 "indice_dificultad_0_100": round(indice, 1),
@@ -390,10 +400,13 @@ def score_section_professors(
     )
 
 
-def backtest_professor_effect_26_1(df_doc_actas: pd.DataFrame) -> dict[str, object]:
+def backtest_professor_effect_26_1(
+    df_doc_actas: pd.DataFrame,
+    dim_cursos: pd.DataFrame | None = None,
+) -> dict[str, object]:
     """
     Validación temporal estricta: entrena solo con `<= 25-2` y evalúa sobre `26-1`
-    comparando Baseline (solo tasa del curso) vs. Two-Way Fixed Effects (Curso + Docente).
+    comparando Baseline (solo curso) vs. Two-Way Huber (Opción A) vs. Opción A + GBDT Residual.
     """
     train_doc, train_dc, train_cur = fit_professor_model(
         df_doc_actas, max_periodo_ord=252, solo_regulares=True
@@ -416,11 +429,21 @@ def backtest_professor_effect_26_1(df_doc_actas: pd.DataFrame) -> dict[str, obje
     y_true_p = scored["pct_desa_sec"].values
     y_base_p = scored["p_desa_curso"].values
     base_intrinseco = scored["dificultad_curso_intrinseca"].fillna(scored["p_desa_curso"]).values
-    y_adj_p = np.clip(base_intrinseco + scored["efecto_docente_aplicado"].values, 0.0, 1.0)
+    y_lin_p = np.clip(base_intrinseco + scored["efecto_docente_aplicado"].values, 0.0, 1.0)
+
+    if dim_cursos is not None and not dim_cursos.empty:
+        scored_tmp = scored.copy()
+        scored_tmp["pred_base"] = y_lin_p
+        gbdt = fit_residual_gbdt(df_doc_actas, dim_cursos, max_periodo_ord=252)
+        adj_gbdt = predict_residual_gbdt(gbdt, scored_tmp, dim_cursos)
+        y_adj_p = np.clip(y_lin_p + adj_gbdt, 0.0, 1.0)
+    else:
+        y_adj_p = y_lin_p
 
     mat = scored["matriculados"].values
     y_true_n = scored["desaprobados"].values
     y_base_n = y_base_p * mat
+    y_lin_n = y_lin_p * mat
     y_adj_n = y_adj_p * mat
 
     def _stats(yt: np.ndarray, yp: np.ndarray) -> dict[str, float]:
@@ -440,9 +463,176 @@ def backtest_professor_effect_26_1(df_doc_actas: pd.DataFrame) -> dict[str, obje
         "n_primera_vez": int((scored["estado_docente"] == "PRIMERA_VEZ_EN_CURSO").sum()),
         "n_nuevos": int((scored["estado_docente"] == "DOCENTE_NUEVO").sum()),
         "baseline_pct_desa": _stats(y_true_p, y_base_p),
+        "lineal_pct_desa": _stats(y_true_p, y_lin_p),
         "con_docente_pct_desa": _stats(y_true_p, y_adj_p),
         "baseline_conteo": _stats(y_true_n, y_base_n),
+        "lineal_conteo": _stats(y_true_n, y_lin_n),
         "con_docente_conteo": _stats(y_true_n, y_adj_n),
         "con_hist_baseline_pct": _stats(y_true_p[con_hist], y_base_p[con_hist]) if con_hist.any() else {},
         "con_hist_docente_pct": _stats(y_true_p[con_hist], y_adj_p[con_hist]) if con_hist.any() else {},
     }
+
+
+class _Depth2Tree:
+    """Árbol de decisión regularizado de profundidad 2 (numpy puro, sin dependencias externas)."""
+
+    def __init__(self, min_leaf: int = 25, l2: float = 40.0):
+        self.min_leaf = min_leaf
+        self.l2 = l2
+        self.root: tuple | None = None
+
+    def _leaf_val(self, y: np.ndarray, w: np.ndarray) -> float:
+        return float(np.sum(w * y) / (np.sum(w) + self.l2))
+
+    def _best_split(self, X: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[int, float, float]:
+        best_gain, best_f, best_thr = 0.0, -1, 0.0
+        g_tot = float(np.sum(w * y))
+        h_tot = float(np.sum(w))
+        base_score = (g_tot ** 2) / (h_tot + self.l2)
+        for f in range(X.shape[1]):
+            col = X[:, f]
+            for thr in np.unique(np.quantile(col, np.linspace(0.1, 0.9, 9))):
+                left = col <= thr
+                n_l = int(np.sum(left))
+                if n_l < self.min_leaf or (len(col) - n_l) < self.min_leaf:
+                    continue
+                g_l = float(np.sum(w[left] * y[left]))
+                h_l = float(np.sum(w[left]))
+                g_r, h_r = g_tot - g_l, h_tot - h_l
+                gain = (g_l ** 2) / (h_l + self.l2) + (g_r ** 2) / (h_r + self.l2) - base_score
+                if gain > best_gain:
+                    best_gain, best_f, best_thr = gain, f, float(thr)
+        return best_f, best_thr, best_gain
+
+    def fit(self, X: np.ndarray, y: np.ndarray, w: np.ndarray, depth: int = 2) -> "_Depth2Tree":
+        def _build(idx: np.ndarray, d: int) -> tuple:
+            if d == 0 or len(idx) < 2 * self.min_leaf:
+                return ("leaf", self._leaf_val(y[idx], w[idx]))
+            f, thr, gain = self._best_split(X[idx], y[idx], w[idx])
+            if f == -1 or gain <= 1e-6:
+                return ("leaf", self._leaf_val(y[idx], w[idx]))
+            mask = X[idx, f] <= thr
+            return ("node", f, thr, _build(idx[mask], d - 1), _build(idx[~mask], d - 1))
+
+        self.root = _build(np.arange(len(y)), depth)
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(X), dtype=float)
+        if self.root is None:
+            return out
+        for i in range(len(X)):
+            node = self.root
+            while node[0] == "node":
+                _, f, thr, lc, rc = node
+                node = lc if X[i, f] <= thr else rc
+            out[i] = float(node[1])
+        return out
+
+
+def _build_gbdt_features(df_scored: pd.DataFrame, dim_cursos: pd.DataFrame) -> np.ndarray:
+    """Construye features no lineales por sección (tamaño, ciclo malla, créditos, paridad, etc.)."""
+    ciclo_cols = [c for c in ["ciclo_i1", "ciclo_i2", "ciclo_i3", "ciclo_i4"] if c in dim_cursos.columns]
+    dim_c = dim_cursos[["codcur", "creditos"] + ciclo_cols].copy()
+    dim_c["ciclo_min"] = dim_c[ciclo_cols].min(axis=1).fillna(10.0) if ciclo_cols else 5.0
+    dim_c["creditos"] = dim_c["creditos"].fillna(3.0)
+    c_map = dim_c.set_index("codcur")[["ciclo_min", "creditos"]].to_dict("index")
+
+    n_sec_per = df_scored.groupby(["periodo", "codcur"])["seccion"].transform("count").values.astype(float)
+    feats: list[list[float]] = []
+    for i, (_, r) in enumerate(df_scored.iterrows()):
+        ci = c_map.get(r["codcur"], {"ciclo_min": 5.0, "creditos": 3.0})
+        es_impar = 1.0 if str(r.get("periodo", "")).endswith("-1") else 0.0
+        pred_b = float(r["pred_base"])
+        dif_c = float(r["dificultad_curso_intrinseca"]) if pd.notna(r.get("dificultad_curso_intrinseca")) else pred_b
+        feats.append([
+            float(r["matriculados"]),
+            pred_b,
+            dif_c,
+            float(r["efecto_docente_aplicado"]),
+            float(r["n_secciones_doc_en_curso"]),
+            1.0 if r["estado_docente"] == "PRIMERA_VEZ_EN_CURSO" else 0.0,
+            1.0 if r["estado_docente"] == "DOCENTE_NUEVO" else 0.0,
+            float(ci["ciclo_min"]),
+            float(ci["creditos"]),
+            es_impar,
+            float(n_sec_per[i]),
+        ])
+    return np.array(feats, dtype=float)
+
+
+def fit_residual_gbdt(
+    df_doc_actas: pd.DataFrame,
+    dim_cursos: pd.DataFrame,
+    max_periodo_ord: int = 261,
+    n_trees: int = config.DOCENTE_GBDT_N_TREES,
+    lr: float = config.DOCENTE_GBDT_LR,
+    min_leaf: int = config.DOCENTE_GBDT_MIN_LEAF,
+    l2: float = config.DOCENTE_GBDT_L2,
+) -> dict[str, object]:
+    """Entrena un GBDT regularizado de prof. 2 sobre residuos estrictamente out-of-fold (<= max_periodo_ord)."""
+    reg_pers = sorted(
+        df_doc_actas[(df_doc_actas["periodo_ord"] <= max_periodo_ord) & (~df_doc_actas["es_verano"])][
+            ["periodo_ord", "periodo"]
+        ]
+        .drop_duplicates()
+        .itertuples(index=False, name=None)
+    )
+    if len(reg_pers) < 2:
+        return {"trees": [], "lr": lr, "n_oof": 0}
+
+    oof_frames: list[pd.DataFrame] = []
+    for idx in range(1, len(reg_pers)):
+        train_max = reg_pers[idx - 1][0]
+        val_per = reg_pers[idx][1]
+        td, tdc, tcur = fit_professor_model(df_doc_actas, max_periodo_ord=train_max, solo_regulares=True)
+        h_sub = df_doc_actas[(df_doc_actas["periodo_ord"] <= train_max) & (~df_doc_actas["es_verano"])]
+        cb = h_sub.groupby("codcur", as_index=False).agg(mh=("matriculados", "sum"), dh=("desaprobados", "sum"))
+        cb["p_desa_curso"] = cb["dh"] / cb["mh"]
+
+        val_df = df_doc_actas[(df_doc_actas["periodo"] == val_per) & (df_doc_actas["matriculados"] >= 10)].copy()
+        if val_df.empty:
+            continue
+        val_df["tiene_carga"] = True
+        val_df = val_df.merge(cb[["codcur", "p_desa_curso"]], on="codcur", how="inner")
+        if val_df.empty:
+            continue
+        sc = score_section_professors(val_df, td, tdc, tcur)
+        bi = sc["dificultad_curso_intrinseca"].fillna(sc["p_desa_curso"]).values
+        sc["pred_base"] = np.clip(bi + sc["efecto_docente_aplicado"].values, 0.0, 1.0)
+        sc["resid"] = sc["pct_desa_sec"].values - sc["pred_base"].values
+        oof_frames.append(sc)
+
+    if not oof_frames:
+        return {"trees": [], "lr": lr, "n_oof": 0}
+
+    oof_df = pd.concat(oof_frames, ignore_index=True)
+    X_oof = _build_gbdt_features(oof_df, dim_cursos)
+    r_oof = oof_df["resid"].values.copy()
+    w_oof = oof_df["matriculados"].astype(float).values
+
+    trees: list[_Depth2Tree] = []
+    for _ in range(n_trees):
+        t = _Depth2Tree(min_leaf=min_leaf, l2=l2).fit(X_oof, r_oof, w_oof, depth=2)
+        r_oof -= lr * t.predict(X_oof)
+        trees.append(t)
+
+    return {"trees": trees, "lr": lr, "n_oof": int(len(oof_df))}
+
+
+def predict_residual_gbdt(
+    gbdt_model: dict[str, object],
+    df_scored: pd.DataFrame,
+    dim_cursos: pd.DataFrame,
+    clip_abs: float = config.DOCENTE_GBDT_CLIP,
+) -> np.ndarray:
+    """Predice la corrección no lineal acotada (±clip_abs) sobre la predicción base de Opción A."""
+    trees = gbdt_model.get("trees", [])
+    lr = float(gbdt_model.get("lr", config.DOCENTE_GBDT_LR))
+    if not trees or df_scored.empty:
+        return np.zeros(len(df_scored), dtype=float)
+    X = _build_gbdt_features(df_scored, dim_cursos)
+    out = np.zeros(len(df_scored), dtype=float)
+    for t in trees:
+        out += lr * t.predict(X)
+    return np.clip(out, -clip_abs, clip_abs)

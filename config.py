@@ -10,29 +10,34 @@ SILVER_DIR = DATA_DIR / "silver"
 SILVER_CSV_DIR = SILVER_DIR / "csv"
 QA_DIR = DATA_DIR / "qa"
 
-# Carpetas de entrada
-ACTAS_ROOT = RAW_DIR / "REPORTE DE APROBADOS POR PERIODO ACADEMICO"
-PROYECCIONES_DIR = RAW_DIR / "PROYECCIONES-2026"
-CARGAS_DIR = RAW_DIR / "cargas-horarias"
-PLANES_DIR = RAW_DIR / "planes_de_estudio"
+# Carpetas de entrada (estructura normalizada snake_case en data/raw/)
+ACTAS_ROOT = RAW_DIR / "actas_dirce"
+CARGAS_DIR = RAW_DIR / "cargas_horarias"
+VACANTES_DIR = RAW_DIR / "vacantes_matriculados"
+VERANO_DIR = RAW_DIR / "verano_procesos"
+PLANES_DIR = RAW_DIR / "planes_estudio"
+PROYECCIONES_DIR = RAW_DIR / "proyecciones_historicas"
 FUTUROS_DIR = BASE_DIR / "inputs_futuros"
 DOCENTES_OUT_DIR = BASE_DIR / "outputs" / "docentes"
 
-# Archivos base en data/raw/
-FILE_CARGA_25_3 = RAW_DIR / "CARGA HORARIA CONSOLIDADA 2025- III.xlsx"
-FILE_OERA_25_3 = RAW_DIR / "FIIS - 20253 Horarios REGISTRADO en el SIGA - OERA.xlsx"
-FILE_FORMS_25_3 = RAW_DIR / "MATRICULA VERANO 25-3 (respuestas).xlsx"
-FILE_PRIORIDAD_25_3 = RAW_DIR / "PRIORIDAD MATRÍCULA VERANO.xlsx"
-FILE_MATRICULADOS_25_3 = RAW_DIR / "REPORTE DE ALUMNOS MATRICULADOS 2025-3.xlsx"
-FILE_SONDEO_SW_25_3 = (
-    RAW_DIR / "Sondeo de cursos para el ciclo de nivelación académica 2025-3 Software (respuestas).xlsx"
-)
-FILE_CARGA_25_2 = RAW_DIR / "CARGA OFICIAL 25-2.xlsx"
-FILE_PROY_25_2 = RAW_DIR / "Proyecciones 2025-2.xlsx"
-FILE_VACANTES_26_2_MD = RAW_DIR / "REPORTE DE VACANTES 2026-2.md"
-FILE_VACANTES_26_2_MD_INICIAL = RAW_DIR / "REPORTE DE VACANTES 2026-II.md"
-FILE_VACANTES_26_2_PDF = RAW_DIR / "REPORTE DE VACANTES 2026-II.pdf"
-FILE_VACANTES_25_2_PDF = ACTAS_ROOT / "25-2" / "REPORTE ALUMNOS MATRICULADOS.pdf"
+# Archivos base normalizados en data/raw/
+FILE_CARGA_25_2 = CARGAS_DIR / "25-2" / "carga_horaria_2025-2_oficial.xlsx"
+FILE_CARGA_25_3 = CARGAS_DIR / "25-3" / "carga_horaria_2025-3_consolidada.xlsx"
+FILE_OERA_25_3 = VERANO_DIR / "25-3" / "horarios_siga_oera_2025-3.xlsx"
+FILE_FORMS_25_3 = VERANO_DIR / "25-3" / "forms_matricula_verano_2025-3.xlsx"
+FILE_PRIORIDAD_25_3 = VERANO_DIR / "25-3" / "prioridad_matricula_verano_2025-3.xlsx"
+FILE_SONDEO_SW_25_3 = VERANO_DIR / "25-3" / "sondeo_software_verano_2025-3.xlsx"
+FILE_MATRICULADOS_25_3 = VACANTES_DIR / "25-3" / "alumnos_matriculados_2025-3_snapshot.xlsx"
+FILE_VACANTES_25_2_PDF = VACANTES_DIR / "25-2" / "vacantes_matriculados_2025-2.pdf"
+FILE_VACANTES_26_2_MD = VACANTES_DIR / "26-2" / "vacantes_2026-2_consolidado.md"
+FILE_VACANTES_26_2_MD_INICIAL = VACANTES_DIR / "26-2" / "vacantes_2026-2_inicial.md"
+FILE_VACANTES_26_2_PDF = VACANTES_DIR / "26-2" / "vacantes_2026-2_inicial.pdf"
+FILE_PROY_25_2 = PROYECCIONES_DIR / "proyeccion_2025-2_malla_creditos.xlsx"
+FILE_PROY_24_2_CONSOL = PROYECCIONES_DIR / "proyeccion_2024-2_consolidado.xlsx"
+FILE_PROY_25_2_I1 = PROYECCIONES_DIR / "proyeccion_2025-2_i1_industrial.xlsx"
+FILE_PROY_25_2_I2 = PROYECCIONES_DIR / "proyeccion_2025-2_i2_sistemas.xlsx"
+FILE_PROY_25_2_I3 = PROYECCIONES_DIR / "proyeccion_2025-2_i3_software.xlsx"
+FILE_PLAN_I4_CSV = PLANES_DIR / "plan_estudios_2026_i4_ia_transcrito.csv"
 
 # Parámetros operativos (ajustables para escenarios 26-3)
 TARGET_PERIODO = "26-3"
@@ -41,14 +46,18 @@ MAX_CURSOS_VERANO = 2
 MIN_ALUMNOS_ABRIR = 15
 CAP_SECCION_DEFAULT = 40
 
-# Parámetros del modelo de efecto docente (Two-Way Fixed Effects Ridge: Curso + Docente + Periodo)
-DOCENTE_K_GLOBAL = 60.0                # referencia histórica (compatibilidad)
-DOCENTE_K_CURSO = 45.0                 # regularización de interacción docente × curso (gamma_jc)
+# Parámetros del modelo de efecto docente (Two-Way Fixed Effects Huber-IRLS Ridge — Opción A)
 DOCENTE_TWOWAY_LAM_CURSO = 1.0         # penalización leve en alpha_c (no encoger cursos difíciles)
 DOCENTE_TWOWAY_LAM_DOCENTE = 50.0      # penalización Ridge en beta_j (efecto puro docente)
 DOCENTE_TWOWAY_LAM_PERIODO = 60.0      # penalización Ridge en tau_t (efecto ciclo)
 DOCENTE_TWOWAY_LAM_INTERACCION = 40.0  # penalización de interacción específica gamma_jc
-DOCENTE_TWOWAY_BALANCE_POWER = 0.35    # balanceo por curso (evita que 1 curso con 10 secc. domine beta_j)
+DOCENTE_TWOWAY_HUBER_DELTA = 0.12      # umbral Huber (12 pp): amortigua secciones extremas en Etapa 1
+DOCENTE_TWOWAY_N_IRLS = 8              # iteraciones IRLS para convergencia robusta
+DOCENTE_GBDT_N_TREES = 40              # árboles prof. 2 sobre residuos out-of-fold (Upgrade 2)
+DOCENTE_GBDT_LR = 0.04                 # tasa de aprendizaje conservadora
+DOCENTE_GBDT_MIN_LEAF = 25             # mínimo de secciones por hoja (evita sobreajuste)
+DOCENTE_GBDT_L2 = 40.0                 # penalización L2 en hojas del GBDT residual
+DOCENTE_GBDT_CLIP = 0.06               # cota máxima de corrección no lineal (±6 pp)
 DOCENTE_BONUS_NUEVO = -0.035           # delta sobre % desaprobados (ligeramente positivo en aprob.)
 DOCENTE_BONUS_PRIMERA_VEZ_CURSO = -0.025  # ajuste positivo en aprob. para 1ra vez dictando el curso
 DOCENTE_DECAY_RECENCIA = 0.75          # peso exponencial por ciclo
@@ -112,7 +121,7 @@ ARQUETIPO_CURSO = {
     "IA001": "E_EMERGENTE",
 }
 
-# Mapeo de pestañas de PRIORIDAD MATRÍCULA VERANO.xlsx -> (CODCUR, SECCION)
+# Mapeo de pestañas de prioridad_matricula_verano_2025-3.xlsx -> (CODCUR, SECCION)
 PRIORIDAD_SHEET_MAP = {
     "DIFERENCIAL - U": ("BMA01", "U"),
     "INTEGRAL - U": ("BMA02", "U"),
@@ -152,7 +161,7 @@ PLAN_CODE_CORRECTIONS: dict[tuple[str, str], dict[str, str]] = {
     },
 }
 
-# Cambios curriculares no documentados en PDFs oficiales (ver CONSIDERACIONES_CAMBIOS_NO_DOCUMENTADOS.md)
+# Cambios curriculares no documentados en PDFs oficiales (ver docs/cambios_curriculares_no_documentados.md)
 PLAN_DELETED_COURSES: dict[tuple[str, str], str] = {
     ("I3", "SW601"): (
         "CND-001: Curso SW601 (Ética en la Ingeniería de Software) eliminado por completo de la malla I3"

@@ -1,6 +1,6 @@
 """Parser unificado para todos los reportes DIRCE (.xls y .xlsx) de aprobados/desaprobados.
 
-Auto-descubre periodos dentro de `data/raw/REPORTE DE APROBADOS POR PERIODO ACADEMICO/`
+Auto-descubre periodos dentro de `data/raw/actas_dirce/`
 (incluyendo futuros archivos de `26-2` cuando se agreguen) y maneja las 5 variantes de esquema.
 """
 
@@ -118,8 +118,8 @@ def _detect_especialidad(
     esp = norm_especialidad(sheet_name)
     if esp != "UNKNOWN":
         return esp
-    # 3. Nombre de archivo (ej. 'reporteCursosI4 (1).xls')
-    m = re.search(r"\b(I[1-4])\b", file_name.upper())
+    # 3. Nombre de archivo (ej. 'actas_2026-1_i4.xls' o 'reporteCursosI4 (1).xls')
+    m = re.search(r"(?:^|[^A-Z0-9])(I[1-4])(?:[^A-Z0-9]|$)", file_name.upper())
     if m:
         return m.group(1)
     m2 = re.search(r"CURSOS(I[1-4])", file_name.upper())

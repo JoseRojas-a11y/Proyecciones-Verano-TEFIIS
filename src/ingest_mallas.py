@@ -78,8 +78,8 @@ def _parse_cursos_sheet(path: Path, esp_label: str) -> pd.DataFrame:
 
 
 def _parse_departamentos_consolidado() -> pd.DataFrame:
-    """Extrae departamento académico desde `PROYECCION 24-2 CONSOLIDADO.xlsx`."""
-    path = config.PROYECCIONES_DIR / "PROYECCION 24-2 CONSOLIDADO.xlsx"
+    """Extrae departamento académico desde `proyeccion_2024-2_consolidado.xlsx`."""
+    path = config.FILE_PROY_24_2_CONSOL
     if not path.exists():
         return pd.DataFrame(columns=["codcur", "departamento"])
     wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
@@ -169,9 +169,9 @@ def build_dim_cursos(
     df_equiv: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Consolida `dim_cursos` uniendo actas, vacantes, planes PDF oficiales (I1..I4) y equivalencias."""
-    malla_i1 = _parse_cursos_sheet(config.PROYECCIONES_DIR / "PROYECCION I1 2025-II.xlsx", "I1")
-    malla_i2 = _parse_cursos_sheet(config.PROYECCIONES_DIR / "PROYECCIÓN I2 2025-II.xlsx", "I2")
-    malla_i3 = _parse_cursos_sheet(config.PROYECCIONES_DIR / "PROYECCION I3 2025-II.xlsx", "I3")
+    malla_i1 = _parse_cursos_sheet(config.FILE_PROY_25_2_I1, "I1")
+    malla_i2 = _parse_cursos_sheet(config.FILE_PROY_25_2_I2, "I2")
+    malla_i3 = _parse_cursos_sheet(config.FILE_PROY_25_2_I3, "I3")
     deps = _parse_departamentos_consolidado()
     p252 = _parse_creditos_proy_25_2()
     df_planes = df_planes if df_planes is not None else pd.DataFrame()

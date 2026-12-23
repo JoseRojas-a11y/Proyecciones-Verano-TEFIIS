@@ -146,32 +146,30 @@ def main() -> None:
         ascending=[False, True, False],
     ).reset_index(drop=True)
 
-    # Columnas del archivo final de predicción
+    # Columnas del archivo final de predicción: resultados finales y reales primero, luego parámetros
     final_cols = [
-        "codcur", "nombre_norm", "arquetipo_verano", "departamento",
-        "prereq_1", "prereq_2",
+        "codcur", "nombre_norm", "arquetipo_verano", "mat_base",
+        # Predicciones finales vs Reales 25-3
+        "pred_matriculados_con_forms", "pred_matriculados_cap", "pred_demanda_bruta",
+        "p10_matriculados", "p90_matriculados",
+        "real_actas_25_3", "abrio_real_25_3", "forms_total",
+        "err_forms_vs_actas", "abs_err_forms_vs_actas",
+        "err_ciego_vs_actas", "abs_err_ciego_vs_actas",
+        "pred_demanda_con_forms", "pred_matriculados_ciego_cap_real", "err_ciego_capreal_vs_actas",
+        "err_demanda_vs_forms",
+        # Detalle real 25-3
+        "vacantes_oferta_real", "censurado_real_25_3", "real_secciones_25_3",
+        "real_snapshot_25_3", "real_pct_desa_25_3",
+        "forms_desap", "forms_niv", "forms_adel", "forms_reinc",
+        # Parámetros y componentes del modelo
+        "prob_apertura", "secciones_sugeridas", "cap_modelo", "motor_principal",
+        "comp_desap", "comp_retiro", "comp_rezago", "comp_habilitados", "comp_saturacion",
         # Features pre-25-3 (<= 25-2)
-        "mat_base", "desa_base", "ret_base", "desa_prev", "ocupacion_base",
+        "desa_base", "ret_base", "desa_prev", "ocupacion_base",
         "pct_desa_base", "pct_desa_ewm", "std_desa_secc_base",
         "aprob_prereq_base", "stock_habilitados_est",
         "abrio_verano_prev", "actas_verano_prev_prom",
-        # Componentes del modelo
-        "comp_desap", "comp_retiro", "comp_rezago", "comp_habilitados", "comp_saturacion",
-        "prob_apertura", "secciones_sugeridas", "cap_modelo",
-        # Predicciones finales
-        "pred_demanda_bruta", "pred_matriculados_cap", "p10_matriculados", "p90_matriculados",
-        "pred_matriculados_ciego_cap_real",
-        "pred_demanda_con_forms", "pred_matriculados_con_forms",
-        # Reales 25-3
-        "abrio_real_25_3", "censurado_real_25_3",
-        "forms_total", "forms_desap", "forms_niv", "forms_adel", "forms_reinc",
-        "vacantes_oferta_real", "real_secciones_25_3", "real_snapshot_25_3", "real_actas_25_3",
-        "real_pct_desa_25_3",
-        # Errores
-        "err_ciego_vs_actas", "abs_err_ciego_vs_actas",
-        "err_demanda_vs_forms", "err_ciego_capreal_vs_actas",
-        "err_forms_vs_actas", "abs_err_forms_vs_actas",
-        "motor_principal",
+        "departamento", "prereq_1", "prereq_2",
     ]
     res_final = res[[c for c in final_cols if c in res.columns]].copy()
 

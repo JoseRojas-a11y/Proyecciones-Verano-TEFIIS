@@ -1,7 +1,7 @@
 """Detección e ingesta automática de archivos futuros (Sondeo / Pre-matrícula 26-3).
 
 Las actas de 26-2 se detectan automáticamente cuando se colocan en:
-  data/raw/REPORTE DE APROBADOS POR PERIODO ACADEMICO/26-2/
+  data/raw/actas_dirce/26-2/
 Los sondeos o formularios de pre-matrícula 26-3 se detectan automáticamente en:
   inputs_futuros/
 """

@@ -290,7 +290,7 @@ def run_qa_checks(
     # Reporte dedicado de limpieza de archivos nuevos
     ph_262 = int(cd_262["es_placeholder"].sum()) if not cd_262.empty else 0
     limp_lines = [
-        "# Reporte de Limpieza — Archivos Nuevos (`planes_de_estudio`, `cargas-horarias`, `REPORTE DE VACANTES 2026-2`)",
+        "# Reporte de Limpieza — Archivos Nuevos (`planes_estudio`, `cargas_horarias`, `vacantes_2026-2_consolidado.md`)",
         "",
         "## 1. Correcciones de Códigos en Planes de Estudio PDF (`qa_correcciones_planes`)",
         "",
@@ -308,12 +308,12 @@ def run_qa_checks(
     limp_lines.extend(
         [
             "",
-            "## 2. Limpieza de `REPORTE DE VACANTES 2026-2.md`",
+            "## 2. Limpieza de `vacantes_2026-2_consolidado.md`",
             f"- **Secciones duplicadas removidas (`qa_duplicados_26_2`):** `{len(df_dups_26_2)}` filas repetidas eliminadas → `{len(v262)}` secciones únicas (`{v262['codcur'].nunique()}` cursos, `{int(v262['matriculados'].sum()):,}` matrículas-curso).",
             f"- **Reglas OCR / salto de línea / truncamiento aplicadas (`config.COURSE_NAME_CORRECTIONS`):** `{len(config.COURSE_NAME_CORRECTIONS)}` reglas activas (`DEREC HOS -> DERECHOS`, `SISTEMA S -> SISTEMAS`, `VERFICACION -> VERIFICACION`, cierre de `SW701`/`SW707`).",
             f"- **Artefactos residuales:** `{len(bad_v262)}` en `26-2` y `{len(bad_dim)}` en `dim_cursos`.",
             "",
-            "## 3. Limpieza de `cargas-horarias/` (`fact_carga_docentes`)",
+            "## 3. Limpieza de `cargas_horarias/` (`fact_carga_docentes`)",
             f"- **Secciones 26-2 cubiertas:** `{len(cd_262)}` secciones (`{cd_262['docente_id'].nunique() if not cd_262.empty else 0}` docentes únicos, `{ph_262}` placeholders `NN`/`SOLO PARA PC` aislados).",
             f"- **Cruce histórico docente ↔ actas DIRCE:** `{len(da_valid):,}` secciones válidas (DNIs corruptos de `25-3` ignorados automáticamente por `trust_dni`).",
             "",
