@@ -15,8 +15,10 @@ import pandas as pd
 
 import config
 from src.ingest_dirce import ingest_dirce_actas
+from src.ingest_docentes import ingest_cargas_docentes
 from src.ingest_futuros import ingest_futuros_26_3
 from src.ingest_mallas import build_dim_cursos
+from src.ingest_planes import ingest_planes_estudio
 from src.ingest_vacantes import ingest_vacantes_y_cargas
 from src.ingest_verano_25_3 import ingest_verano_25_3
 from src.utils_normalize import save_table
@@ -173,21 +175,37 @@ def main() -> None:
         f"{len(verano_tables['fact_sondeo_sw_25_3']):,} votos Sondeo SW"
     )
 
-    # 4. Catálogo maestro de cursos (`dim_cursos`) + archivos futuros (si existen)
-    dim_cursos = build_dim_cursos(df_actas_cur, vac_tables["fact_vacantes_seccion"])
+    # 4. Planes PDF + catálogo maestro `dim_cursos` + cargas docentes + archivos futuros
+    planes_tables = ingest_planes_estudio()
+    df_planes = planes_tables["dim_planes_estudio"]
+    df_equiv = planes_tables["dim_equivalencias"]
+    df_corr_pl = planes_tables["qa_correcciones_planes"]
+    dim_cursos = build_dim_cursos(
+        df_actas_cur,
+        vac_tables["fact_vacantes_seccion"],
+        df_planes=df_planes,
+        df_equiv=df_equiv,
+    )
+    doc_tables = ingest_cargas_docentes(df_actas_sec=df_actas_sec)
     futuros = ingest_futuros_26_3()
+    df_cd = doc_tables["fact_carga_docentes"]
+    df_da = doc_tables["fact_docente_seccion_actas"]
     print(
-        f"[4/5] Catálogo `dim_cursos`: {len(dim_cursos):,} cursos únicos | "
-        f"archivos futuros detectados={list(futuros.keys())}"
+        f"[4/5] Catálogo `dim_cursos`: {len(dim_cursos):,} cursos | "
+        f"Planes PDF: {len(df_planes)} filas ({len(df_equiv)} equiv., {len(df_corr_pl)} corr.) | "
+        f"Docentes: {len(df_cd):,} secciones ({df_cd['docente_id'].nunique() if not df_cd.empty else 0} profs), "
+        f"{len(df_da):,} cruces actas | futuros={list(futuros.keys())}"
     )
 
     # 5. Consolidar todas las tablas Silver + Gold
     all_silver: dict[str, pd.DataFrame] = {
         "dim_cursos": dim_cursos,
+        **planes_tables,
         "fact_actas_seccion": df_actas_sec,
         "fact_actas_curso": df_actas_cur,
         **vac_tables,
         **verano_tables,
+        **doc_tables,
         **futuros,
     }
     for name, df in all_silver.items():

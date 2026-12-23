@@ -46,13 +46,15 @@ def extract_codcur(text: object) -> Optional[str]:
 
 
 def norm_nombre_curso(value: object) -> str:
-    """Limpia nombre de curso (quita guion final, saltos de línea y espacios extra)."""
+    """Limpia nombre de curso (quita guion final, saltos de línea, espacios extra y artefactos OCR/PDF)."""
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return ""
     s = str(value).replace("\n", " ").replace("\r", " ").strip()
     s = re.sub(r"\s+", " ", s)
-    s = re.sub(r"\s*-\s*$", "", s)
-    return s.upper()
+    s = re.sub(r"\s*-\s*$", "", s).upper()
+    for pat, repl in config.COURSE_NAME_CORRECTIONS:
+        s = re.sub(pat, repl, s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def norm_seccion(value: object) -> Optional[str]:
@@ -198,6 +200,57 @@ def to_int_safe(value: object, default: Optional[int] = None) -> Optional[int]:
 def get_arquetipo(codcur: str) -> str:
     """Devuelve el arquetipo asignado a un curso (default: F_NULA_ESTRUCTURAL)."""
     return config.ARQUETIPO_CURSO.get(codcur, "F_NULA_ESTRUCTURAL")
+
+
+_DOCENTE_STOPWORDS = {"DE", "DEL", "LA", "LAS", "LOS", "Y"}
+_DOCENTE_PLACEHOLDERS = ("DESIGNAR", "VACANTE", "PENDIENTE", "SIN DOCENTE", "POR ASIGNAR")
+
+
+def norm_docente_name(value: object) -> str:
+    """Normaliza nombre de docente: sin NBSP, tildes, comas ni signos, mayúsculas."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    s = str(value).replace("\xa0", " ").replace("\n", " ").replace("\r", " ")
+    s = strip_accents(s).upper()
+    s = re.sub(r"[,.;:()\[\]]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def norm_dni(value: object) -> Optional[str]:
+    """Limpia DNI a 8 dígitos (zfill); retorna None si es inválido, multi-DNI o texto."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    s = str(value).replace("\xa0", " ").strip().upper()
+    if not s or "/" in s or "SOLO PARA" in s:
+        return None
+    # Manejar floats de Excel tipo '30857223.0'
+    if re.match(r"^\d+\.0$", s):
+        s = s[:-2]
+    digits = re.sub(r"\D", "", s)
+    if len(digits) in (7, 8):
+        return digits.zfill(8)
+    return None
+
+
+def is_docente_placeholder(name_norm: str, dni_raw: object = None) -> bool:
+    """Detecta filas placeholder/reserva sin docente real (ej. 'NN', 'SOLO PARA PC')."""
+    dni_txt = norm_key_text(dni_raw)
+    if "SOLO PARA PC" in dni_txt:
+        return True
+    if not name_norm or len(name_norm) < 4 or name_norm in {"NN", "N N", "S N", "SN"}:
+        return True
+    return any(tok in name_norm for tok in _DOCENTE_PLACEHOLDERS)
+
+
+def docente_name_signature(name_norm: str) -> str:
+    """Genera llave robusta (primeros 3 tokens significativos) para cruzar nombres sin DNI."""
+    if not name_norm:
+        return ""
+    tokens = [t for t in name_norm.split() if t not in _DOCENTE_STOPWORDS and len(t) > 0]
+    if not tokens:
+        return ""
+    return " ".join(tokens[:3])
 
 
 def save_table(df: pd.DataFrame, name: str, out_dir: Path = config.SILVER_DIR) -> tuple[Path, Path]:
