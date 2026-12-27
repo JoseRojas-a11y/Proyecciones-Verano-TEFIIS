@@ -118,20 +118,48 @@ def _solve_twoway_ridge(
     beta = {j: float(theta[1 + nc + j_idx[j]]) for j in profs}
     tau = {t: float(theta[1 + nc + nj + t_idx[t]]) for t in pers}
 
-    # Centrar β y τ a media 0 (absorbiendo en μ) para identificabilidad exacta: β_j=0 = docente promedio
+    # Centrar β_1 y τ a media 0 (absorbiendo en μ) para identificabilidad exacta de α_c
     b_mean = float(np.mean(list(beta.values()))) if beta else 0.0
     t_mean = float(np.mean(list(tau.values()))) if tau else 0.0
     beta = {j: float(np.clip(v - b_mean, -0.35, 0.35)) for j, v in beta.items()}
     tau = {t: v - t_mean for t, v in tau.items()}
     mu = mu + b_mean + t_mean
 
-    # Etapa 2: interacción específica docente × curso γ_{j,c} sobre pesos reales (sin recortar Huber)
     work["w_comb"] = w_base
     work["w_huber"] = w_rob
     work["p_curso_intrinseco"] = work["codcur"].map(lambda c: float(np.clip(mu + alpha[c], 0.0, 1.0)))
-    work["beta_docente"] = work["docente_id"].map(beta)
     work["tau_periodo"] = work["periodo"].map(tau)
     work["delta_vs_curso_puro"] = work["pct_desa_sec"] - work["p_curso_intrinseco"] - work["tau_periodo"]
+
+    # Desacoplamiento Alt 4: β_j puro como promedio equitativo entre los cursos distintos que dicta el docente
+    # (ponderado solo por confiabilidad interna de cada curso: mat_jc / (mat_jc + prior))
+    mat_prior = config.DOCENTE_BETA_COURSE_MAT_PRIOR
+    k_courses = config.DOCENTE_BETA_K_COURSES
+    pc_deltas: dict[str, list[tuple[float, float]]] = {j: [] for j in profs}
+    for (j, _c), grp in work.groupby(["docente_id", "codcur"]):
+        d_jc = float(np.average(grp["delta_vs_curso_puro"].values, weights=grp["w_comb"].values))
+        mat_jc = float(grp["matriculados"].sum())
+        rel_jc = mat_jc / (mat_jc + mat_prior)
+        pc_deltas[j].append((d_jc, rel_jc))
+
+    beta_eq: dict[str, float] = {}
+    for j in profs:
+        pairs = pc_deltas[j]
+        if not pairs:
+            beta_eq[j] = 0.0
+            continue
+        vals = np.array([p[0] for p in pairs])
+        ws = np.array([p[1] for p in pairs])
+        d_mean = float(np.average(vals, weights=ws))
+        n_eff = float(np.sum(ws))
+        shrink = n_eff / (n_eff + k_courses)
+        beta_eq[j] = float(np.clip(shrink * d_mean, -0.35, 0.35))
+
+    bm_eq = float(np.mean(list(beta_eq.values()))) if beta_eq else 0.0
+    beta = {j: float(np.clip(v - bm_eq, -0.35, 0.35)) for j, v in beta_eq.items()}
+
+    # Etapa 2: interacción específica docente × curso γ_{j,c} sobre pesos reales (sin recortar Huber)
+    work["beta_docente"] = work["docente_id"].map(beta)
     work["resid_stage1"] = work["delta_vs_curso_puro"] - work["beta_docente"]
 
     gamma: dict[tuple[str, str], float] = {}

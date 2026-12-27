@@ -110,7 +110,7 @@ def _write_docentes_report(
     lines = [
         "# Clasificación y Efecto Docente — FIIS-UNI (2024-1 a 2026-1 → 2026-2)",
         "",
-        "> **Metodología:** Modelo híbrido **Two-Way Fixed Effects Huber-IRLS Ridge (Opción A) + GBDT Residual regularizado (Upgrade 2)**: `pct_desa = μ + α_c (curso) + β_j (docente) + τ_t (ciclo) + γ_{j,c} (interacción) + g_GBDT(x)`.",
+        "> **Metodología:** Modelo híbrido **Two-Way Huber-IRLS Ridge (`α_c` por alumnos) + `β_j` equitativo por curso (Alt 4) + GBDT Residual regularizado**: `pct_desa = μ + α_c (curso) + β_j (docente puro) + τ_t (ciclo) + γ_{j,c} (interacción) + g_GBDT(x)`.",
         f"> Parámetros: `λ_curso={config.DOCENTE_TWOWAY_LAM_CURSO}`, `λ_docente={config.DOCENTE_TWOWAY_LAM_DOCENTE}`, `λ_periodo={config.DOCENTE_TWOWAY_LAM_PERIODO}`, `λ_interacción={config.DOCENTE_TWOWAY_LAM_INTERACCION}`, `huber_delta={config.DOCENTE_TWOWAY_HUBER_DELTA}`, `GBDT(trees={config.DOCENTE_GBDT_N_TREES}, lr={config.DOCENTE_GBDT_LR}, l2={config.DOCENTE_GBDT_L2}, clip=±{config.DOCENTE_GBDT_CLIP*100:.0f}pp)`, `decay={config.DOCENTE_DECAY_RECENCIA}`, bonus nuevo `={config.DOCENTE_BONUS_NUEVO:+.3f}`, 1ra vez `={config.DOCENTE_BONUS_PRIMERA_VEZ_CURSO:+.3f}`.",
         "",
         "## 1. Resumen de Clasificación",
@@ -126,8 +126,8 @@ def _write_docentes_report(
         "| Modelo | MAE `% desa` | RMSE `% desa` | R² `% desa` | MAE `# desap` | RMSE `# desap` | R² `# desap` |",
         "|---|---:|---:|---:|---:|---:|---:|",
         f"| Baseline (solo curso) | {bp['mae']*100:.2f} pp | {bp['rmse']*100:.2f} pp | {bp['r2']:.4f} | {bc['mae']:.2f} | {bc['rmse']:.2f} | {bc['r2']:.4f} |",
-        f"| Opción A (Two-Way Huber-IRLS) | {lp.get('mae', dp['mae'])*100:.2f} pp | {lp.get('rmse', dp['rmse'])*100:.2f} pp | {lp.get('r2', dp['r2']):.4f} | {lc.get('mae', dc['mae']):.2f} | {lc.get('rmse', dc['rmse']):.2f} | {lc.get('r2', dc['r2']):.4f} |",
-        f"| **Opción A + GBDT Residual (Prod.)** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
+        f"| Two-Way Huber + β_j equitativo (Alt 4 lineal) | {lp.get('mae', dp['mae'])*100:.2f} pp | {lp.get('rmse', dp['rmse'])*100:.2f} pp | {lp.get('r2', dp['r2']):.4f} | {lc.get('mae', dc['mae']):.2f} | {lc.get('rmse', dc['rmse']):.2f} | {lc.get('r2', dc['r2']):.4f} |",
+        f"| **Alt 4 + GBDT Residual (Prod.)** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
     ]
     if hbp and hdp:
         lines.extend([
@@ -691,7 +691,7 @@ def main() -> None:
         "# Estimación de Actas Finales `2026-2` (Curso + Efecto Docente)",
         "",
         "> **Base:** `vacantes_2026-2_consolidado.md` (`24/09/2026`: **154 cursos / 377 secciones / 11,505 matrículas-curso / 1,854 alumnos únicos**).  ",
-        "> **Efecto profesor:** Modelo híbrido **Two-Way Fixed Effects Huber-IRLS Ridge (Opción A) + GBDT Residual (Upgrade 2)** (`data/raw/cargas_horarias/` `24-1..26-2`) integrado sección por sección con peso estricto por alumnos antes de consolidar a curso.  ",
+        "> **Efecto profesor:** Modelo híbrido **Two-Way Huber-IRLS + `β_j` equitativo por curso (Alt 4) + GBDT Residual** (`data/raw/cargas_horarias/` `24-1..26-2`) integrado sección por sección antes de consolidar a curso.  ",
         f"> **Validación `<=25-2 → 26-1`:** MAE `% desap` `{bp['mae']*100:.2f} pp` (solo curso) → **`{dp['mae']*100:.2f} pp`** (con docente) | R² `{bp['r2']:.4f}` → **`{dp['r2']:.4f}`**.",
         "",
         "## 1. Totales Proyectados `2026-2`",
@@ -710,7 +710,7 @@ def main() -> None:
     ]
     for _, r in top_desa.iterrows():
         lines.append(
-            f"| `{r['codcur']}` | {str(r['nombre_curso'])[:30]} | `{r['arquetipo_verano'][:1]}` | "
+            f"| `{r['codcur']}` | {str(r['nombre_curso'])[:45]} | `{r['arquetipo_verano'][:1]}` | "
             f"{int(r['matriculados_26_2'])} | {int(r['est_retiros_p50'])} | {int(r['est_aprobados_p50'])} | "
             f"{int(r['est_desa_sin_docente_p50'])} | **{int(r['est_desaprobados_p50'])}** | "
             f"{int(r['delta_efecto_docente']):+d} | {int(r['est_desa_p10'])}–{int(r['est_desa_p90'])} | "

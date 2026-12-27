@@ -268,6 +268,24 @@ def run_qa_checks(
         "CND-001 (elim. SW601) y CND-002 (SW401->SI405 + prereqs SI505/SW505)",
     )
 
+    # 7f. Regla canónica global: SI501 = IO I, SI601 = IO II (con prereq_1=SI501)
+    si501_nom = str(df_dim.loc[df_dim["codcur"] == "SI501", "nombre_norm"].iloc[0]) if (not df_dim.empty and (df_dim["codcur"] == "SI501").any()) else ""
+    si601_nom = str(df_dim.loc[df_dim["codcur"] == "SI601", "nombre_norm"].iloc[0]) if (not df_dim.empty and (df_dim["codcur"] == "SI601").any()) else ""
+    si601_pre = str(df_dim.loc[df_dim["codcur"] == "SI601", "prereq_1"].iloc[0]) if (not df_dim.empty and (df_dim["codcur"] == "SI601").any()) else ""
+    io_ok = (
+        "OPERACIONES I" in norm_key_text(si501_nom)
+        and "OPERACIONES II" not in norm_key_text(si501_nom)
+        and "OPERACIONES II" in norm_key_text(si601_nom)
+        and si601_pre == "SI501"
+    )
+    add_check(
+        "si501_si601_mapeo_canonico",
+        io_ok,
+        "SI501=IO I, SI601=IO II (prereq=SI501)",
+        f"SI501='{si501_nom}', SI601='{si601_nom}' (prereq={si601_pre})",
+        "CND-003: evita confusión por errata tipográfica en plan de estudios I3",
+    )
+
     ocr_pat = re.compile(r"\bDEREC\s+HOS\b|\bSISTEMA\s+S\b|\bVERFICACION\b|CAMBIOS DE$|\([^)]+$")
     bad_v262 = [
         f"{c}:{n}"

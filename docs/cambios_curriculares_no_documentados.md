@@ -12,6 +12,7 @@ Su propósito es servir como **fuente de verdad complementaria** para el pipelin
 |---|:---:|---|---|:---:|---|
 | `CND-001` | `I3` (Software) | `SW601` (*Ética en la Ingeniería de Software*) | **Eliminación total** | Definitiva (nunca se dictó) | Excluir de universo candidato; demanda estructural = `0`. |
 | `CND-002` | `I3` (Software) | `SW401` → `SI405` (*Modelado Conceptual de Datos*) | **Eliminación + Reemplazo por curso común** | Último ciclo de `SW401`: **`25-2`**. Reemplazo activo desde **`26-1`**. | `SW401` pasa a inactivo (`0` demanda); **`SI405`** absorbe cohorte `I3` (`ciclo_i3 = 4`) y eleva su demanda potencial de verano. |
+| `CND-003` | `I1`, `I2`, `I3` | `SI501` = **IO I** · `SI601` = **IO II** | **Errata tipográfica en PDF `I3` + truncamiento en reportes** | Permanente (verificado en DIRCE y `26-2`) | Evita confundir `SI501` (`IO I`, 39 sol., 48 est. desa.) con `SI601` (`IO II`, 40 sol., 31 est. desa.). |
 
 > **Nota de trazabilidad (errata de imprenta ya corregida en ETL):** Adicionalmente, en el PDF oficial de `I3` (`plan_estudios_2026_i3_software.pdf`, p. 21), el curso de 6to ciclo *Investigación de Operaciones* figura impreso erróneamente como `SI605` (código que en DIRCE corresponde a *Arquitectura Empresarial* de `I2`) en lugar de `SI501`. Esta errata ya está corregida automáticamente vía `PLAN_CODE_CORRECTIONS` en [config.py](../config.py).
 
@@ -47,6 +48,19 @@ Su propósito es servir como **fuente de verdad complementaria** para el pipelin
   - `SW401` figuraba como `E_EMERGENTE` en `config.py` por haber recibido votos en el sondeo de Software `25-3`; debe pasar a **inactivo/reemplazado** (`0` demanda futura).
   - **`SI405` ahora es curso común de 4to ciclo para `I2`, `I3` e `I4`** (`ciclo_i3 = 4`). A diferencia de `SW401` (que tuvo `0%` de desaprobados), `SI405` presenta tasas de desaprobación altas (`34.3%` en `26-1`, `51.1%` en `25-2`), por lo que la cohorte de `I3` ahora aporta desaprobados y demanda de nivelación directamente sobre `SI405` (y habilita `SI505` y `SW505`).
   - Al consolidar historial o equivalencias (`dim_equivalencias`), `SI405` puede registrar equivalencia operativa desde `SW401` para `I3`, pero **no** debe heredar la tasa de desaprobación `0%` de `SW401` (debe mantener el historial propio de `SI405`, que tiene 8 ciclos completos en DIRCE).
+
+---
+
+### `CND-003` — Mapeo canónico global `SI501` (Investigación de Operaciones I) vs. `SI601` (Investigación de Operaciones II)
+- **Regla canónica verificada (DIRCE, planes `I1`/`I2` y vacantes `26-2`):**
+  - **`SI501`** = **`INVESTIGACION DE OPERACIONES I`** (`ciclo_i1 = 5`, `ciclo_i2 = 6`, `ciclo_i3 = 6`).
+  - **`SI601`** = **`INVESTIGACION DE OPERACIONES II`** (`ciclo_i1 = 6`, `ciclo_i2 = 7`, prerrequisito obligatorio **`SI501`**).
+- **Origen de la confusión:**
+  1. En el PDF oficial de `I3` (`plan_estudios_2026_i3_software.pdf`, p. 21), `SI501` figura impreso erróneamente como `SI605` y sin el numeral romano `I` (`INVESTIGACIÓN DE OPERACIONES`), ya corregido mediante `PLAN_CODE_CORRECTIONS` en [config.py](../config.py).
+  2. En los reportes Markdown anteriores, el recorte de texto a `30` caracteres (`[:30]`) truncaba `INVESTIGACION DE OPERACIONES II` (31 caracteres) a `INVESTIGACION DE OPERACIONES I`, haciendo que `SI601` y `SI501` mostraran visualmente el mismo nombre.
+- **Blindaje aplicado en el pipeline:**
+  - Se amplió el ancho de nombre en los reportes Markdown (`[:45]`) en `project_verano_26_3.py` y `estimate_actas_26_2.py`.
+  - Se añadió el check automático **`si501_si601_mapeo_canonico`** en [src/validate_qa.py](../src/validate_qa.py) que garantiza en cada ejecución que `SI501 = IO I`, `SI601 = IO II` y `SI601.prereq_1 = SI501`.
 
 ---
 
