@@ -182,6 +182,66 @@ def run_qa_checks(
         f"periodos={sorted(da_valid['periodo'].unique().tolist()) if not da_valid.empty else []}",
     )
 
+    df_da_esp = tables.get("fact_docente_seccion_esp_actas", pd.DataFrame())
+    da_esp_valid = (
+        df_da_esp[(~df_da_esp["es_placeholder"]) & df_da_esp["docente_id"].notna()]
+        if not df_da_esp.empty
+        else pd.DataFrame()
+    )
+    esps_da = set(da_esp_valid["especialidad"].unique()) if not da_esp_valid.empty else set()
+    bal_ok = False
+    bal_note = ""
+    if not df_da_esp.empty and not df_da.empty:
+        reg_det = df_da_esp[~df_da_esp["es_verano"]]
+        sum_esp = (
+            reg_det.groupby(["periodo", "codcur", "seccion"], as_index=False)["matriculados"]
+            .sum()
+            .rename(columns={"matriculados": "mat_esp_sum"})
+        )
+        chk_m = sum_esp.merge(
+            df_da[["periodo", "codcur", "seccion", "matriculados"]],
+            on=["periodo", "codcur", "seccion"],
+            how="inner",
+        )
+        n_mismatch = int((chk_m["mat_esp_sum"] != chk_m["matriculados"]).sum())
+        bal_ok = (len(chk_m) > 0) and (n_mismatch == 0)
+        bal_note = f"esps={sorted(esps_da)}, secciones_reconciliadas={len(chk_m)}, mismatch={n_mismatch}"
+    add_check(
+        "docentes_cruce_especialidad_seccion",
+        len(da_esp_valid) >= 2200 and {"I1", "I2", "I3", "I4"}.issubset(esps_da) and bal_ok,
+        ">= 2200 filas, I1..I4, balance exacto vs seccion",
+        len(da_esp_valid),
+        bal_note,
+    )
+
+    # 7b-bis. Matrícula real por carrera 2026-II (PDF oficial de postmatrícula)
+    df_mpdf = tables.get("fact_matricula_26_2_seccion_esp", pd.DataFrame())
+    df_mres = tables.get("dim_matricula_26_2_resumen_esp", pd.DataFrame())
+    mpdf_qa_path = out_dir / "validacion_matricula_26_2_pdf.json"
+    mpdf_ok = False
+    mpdf_note = "PDF no cargado"
+    mpdf_actual = "0/0"
+    if not df_mpdf.empty and not df_mres.empty and mpdf_qa_path.exists():
+        mqa = json.loads(mpdf_qa_path.read_text(encoding="utf-8"))
+        n_alu = int(df_mres["alumnos_unicos_pdf"].sum())
+        n_mat = int(df_mpdf["matriculados_pdf"].sum())
+        esps_m = set(df_mres["especialidad"].unique())
+        mpdf_ok = (
+            mqa.get("passed") == mqa.get("total_checks")
+            and n_alu == 2008
+            and n_mat == 11306
+            and {"I1", "I2", "I3", "I4"}.issubset(esps_m)
+        )
+        mpdf_actual = f"{n_alu} alum / {n_mat} mat"
+        mpdf_note = f"pdf_checks={mqa.get('passed')}/{mqa.get('total_checks')}, checksum={mqa.get('checksum_creditos_ok')}/{n_alu}"
+    add_check(
+        "matricula_26_2_pdf_completa",
+        mpdf_ok,
+        "2008 alum / 11306 mat, 8/8 checks PDF",
+        mpdf_actual,
+        mpdf_note,
+    )
+
     # 7c. Planes de estudio PDF y equivalencias de malla
     df_pl = tables.get("dim_planes_estudio", pd.DataFrame())
     df_eq = tables.get("dim_equivalencias", pd.DataFrame())

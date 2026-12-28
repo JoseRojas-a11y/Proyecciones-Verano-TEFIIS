@@ -24,6 +24,7 @@ from src.models_verano import (
     predict_summer_blind,
     predict_with_survey,
 )
+from src.utils_normalize import allocate_int_by_shares
 
 OUT_DIR = config.BASE_DIR / "outputs" / "backtest_25_3"
 
@@ -107,7 +108,7 @@ def main() -> None:
         .agg(real_snapshot_25_3=("codigo_uni", "count"))
     )
     real_actas = df_actas_cur[df_actas_cur["periodo"] == "25-3"][
-        ["codcur", "n_secciones", "matriculados", "aprobados", "desaprobados", "pct_desa"]
+        ["codcur", "n_secciones", "matriculados", "aprobados", "desaprobados", "pct_desa", "mat_i1", "mat_i2", "mat_i3", "mat_i4"]
     ].rename(
         columns={
             "n_secciones": "real_secciones_25_3",
@@ -115,6 +116,10 @@ def main() -> None:
             "aprobados": "real_aprob_25_3",
             "desaprobados": "real_desa_25_3",
             "pct_desa": "real_pct_desa_25_3",
+            "mat_i1": "real_actas_i1",
+            "mat_i2": "real_actas_i2",
+            "mat_i3": "real_actas_i3",
+            "mat_i4": "real_actas_i4",
         }
     )
 
@@ -122,8 +127,101 @@ def main() -> None:
         pred_full.merge(real_snap, on="codcur", how="left")
         .merge(real_actas, on="codcur", how="left")
     )
-    for col in ["real_snapshot_25_3", "real_secciones_25_3", "real_actas_25_3", "real_aprob_25_3", "real_desa_25_3"]:
+    for col in [
+        "real_snapshot_25_3", "real_secciones_25_3", "real_actas_25_3",
+        "real_aprob_25_3", "real_desa_25_3",
+        "real_actas_i1", "real_actas_i2", "real_actas_i3", "real_actas_i4",
+    ]:
         res[col] = res[col].fillna(0).astype(int)
+
+    # Desagregación por especialidad (I1..I3, I4=0 en 25-3):
+    # - Escenario ciego: usa shares reales de 25-2 (sin fuga temporal)
+    # - Escenario con Forms: usa conteos reales de Forms 25-3 por (codcur, especialidad)
+    a252_sh = df_actas_cur[df_actas_cur["periodo"] == "25-2"].set_index("codcur")
+    f_valid_253 = df_forms_25_3[df_forms_25_3["valido_curso"]].copy()
+    f_esp_piv = f_valid_253.pivot_table(
+        index="codcur", columns="especialidad", values="codigo_uni", aggfunc="count", fill_value=0
+    )
+    snap_esp_piv = df_mat_25_3.pivot_table(
+        index="codcur", columns="especialidad", values="codigo_uni", aggfunc="count", fill_value=0
+    )
+
+    def _split_float_exact(total: float, shares: dict[str, float]) -> dict[str, float]:
+        esps = config.ESPECIALIDADES
+        clean = {e: max(0.0, float(shares.get(e, 0.0))) for e in esps}
+        s = sum(clean.values())
+        if total <= 0 or s <= 0:
+            return {e: 0.0 for e in esps}
+        vals = {e: round(total * clean[e] / s, 1) for e in esps}
+        return vals
+
+    for e in config.ESPECIALIDADES:
+        el = e.lower()
+        res[f"pred_ciego_{el}"] = 0.0
+        res[f"pred_forms_{el}"] = 0.0
+        res[f"forms_{el}"] = 0
+        res[f"real_snap_{el}"] = 0
+
+    esp_long_rows: list[dict[str, object]] = []
+    for idx_r, rr in res.iterrows():
+        c = str(rr["codcur"])
+        # Shares de 25-2 (solo I1..I3 existen en 25-2/25-3)
+        if c in a252_sh.index and float(a252_sh.loc[c, "matriculados"]) > 0:
+            m252 = float(a252_sh.loc[c, "matriculados"])
+            sh_252 = {
+                "I1": float(a252_sh.loc[c, "mat_i1"]) / m252,
+                "I2": float(a252_sh.loc[c, "mat_i2"]) / m252,
+                "I3": float(a252_sh.loc[c, "mat_i3"]) / m252,
+                "I4": 0.0,
+            }
+        else:
+            sh_252 = {"I1": 0.45, "I2": 0.45, "I3": 0.10, "I4": 0.0}
+
+        # Conteos Forms 25-3 por especialidad
+        f_cnt = {
+            e: int(f_esp_piv.loc[c, e]) if (c in f_esp_piv.index and e in f_esp_piv.columns) else 0
+            for e in config.ESPECIALIDADES
+        }
+        snap_cnt = {
+            e: int(snap_esp_piv.loc[c, e]) if (c in snap_esp_piv.index and e in snap_esp_piv.columns) else 0
+            for e in config.ESPECIALIDADES
+        }
+        sh_forms = {e: float(f_cnt[e]) for e in config.ESPECIALIDADES} if sum(f_cnt.values()) > 0 else sh_252
+
+        pc_split = _split_float_exact(float(rr["pred_matriculados_cap"]), sh_252)
+        pf_split = _split_float_exact(float(rr["pred_matriculados_con_forms"]), sh_forms)
+
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            res.at[idx_r, f"pred_ciego_{el}"] = pc_split[e]
+            res.at[idx_r, f"pred_forms_{el}"] = pf_split[e]
+            res.at[idx_r, f"forms_{el}"] = f_cnt[e]
+            res.at[idx_r, f"real_snap_{el}"] = snap_cnt[e]
+
+            ra_e = int(rr[f"real_actas_{el}"])
+            if ra_e > 0 or pc_split[e] > 0 or pf_split[e] > 0 or f_cnt[e] > 0:
+                esp_long_rows.append(
+                    {
+                        "especialidad": e,
+                        "codcur": c,
+                        "nombre_norm": rr["nombre_norm"],
+                        "arquetipo_verano": rr["arquetipo_verano"],
+                        "abrio_real_25_3": bool(ra_e > 0 or rr["real_actas_25_3"] > 0),
+                        "pred_forms_esp": pf_split[e],
+                        "pred_ciego_esp": pc_split[e],
+                        "forms_esp": f_cnt[e],
+                        "real_snap_esp": snap_cnt[e],
+                        "real_actas_esp": ra_e,
+                        "err_forms_esp": round(pf_split[e] - ra_e, 1),
+                        "err_ciego_esp": round(pc_split[e] - ra_e, 1),
+                    }
+                )
+
+    df_bt_esp = (
+        pd.DataFrame(esp_long_rows)
+        .sort_values(["especialidad", "real_actas_esp", "codcur"], ascending=[True, False, True])
+        .reset_index(drop=True)
+    )
 
     res["abrio_real_25_3"] = res["real_actas_25_3"] > 0
     res["censurado_real_25_3"] = (res["vacantes_oferta_real"] > 0) & (
@@ -153,6 +251,10 @@ def main() -> None:
         "pred_matriculados_con_forms", "pred_matriculados_cap", "pred_demanda_bruta",
         "p10_matriculados", "p90_matriculados",
         "real_actas_25_3", "abrio_real_25_3", "forms_total",
+        "pred_forms_i1", "pred_forms_i2", "pred_forms_i3", "pred_forms_i4",
+        "real_actas_i1", "real_actas_i2", "real_actas_i3", "real_actas_i4",
+        "pred_ciego_i1", "pred_ciego_i2", "pred_ciego_i3", "pred_ciego_i4",
+        "forms_i1", "forms_i2", "forms_i3", "forms_i4",
         "err_forms_vs_actas", "abs_err_forms_vs_actas",
         "err_ciego_vs_actas", "abs_err_ciego_vs_actas",
         "pred_demanda_con_forms", "pred_matriculados_ciego_cap_real", "err_ciego_capreal_vs_actas",
@@ -177,6 +279,8 @@ def main() -> None:
     pq_path = OUT_DIR / "prediccion_verano_25_3.parquet"
     res_final.to_csv(csv_path, index=False, encoding="utf-8-sig")
     res_final.to_parquet(pq_path, index=False)
+    df_bt_esp.to_csv(OUT_DIR / "prediccion_verano_25_3_especialidad.csv", index=False, encoding="utf-8-sig")
+    df_bt_esp.to_parquet(OUT_DIR / "prediccion_verano_25_3_especialidad.parquet", index=False)
 
     # 5. Calcular métricas globales y por arquetipo
     abrieron = res_final[res_final["abrio_real_25_3"]].copy()
@@ -258,6 +362,28 @@ def main() -> None:
             f"{r['mae_ciego']} | {r['wape_ciego']} | {r['real_forms']} | {r['pred_demanda']} | "
             f"{r['mae_vs_forms']} | {r['mae_con_forms']} | {r['wape_con_forms']} |"
         )
+
+    lines.extend(
+        [
+            "",
+            "## 2b. Desempeño por Especialidad (`I1..I3`; `I4 = 0` en `25-3`)",
+            "",
+            "| Especialidad | Actas Real | Pred Ciego | MAE Ciego | WAPE Ciego | Pred c/Forms | MAE c/Forms | WAPE c/Forms |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for e in config.ESPECIALIDADES:
+        el = e.lower()
+        mb_e = _metrics(abrieron[f"real_actas_{el}"], abrieron[f"pred_ciego_{el}"])
+        mf_e = _metrics(abrieron[f"real_actas_{el}"], abrieron[f"pred_forms_{el}"])
+        lines.append(
+            f"| **`{e}`** | {int(mb_e['total_real'])} | {mb_e['total_pred']:.1f} | {mb_e['mae']} | "
+            f"{mb_e['wape_pct']}% | {mf_e['total_pred']:.1f} | {mf_e['mae']} | {mf_e['wape_pct']}% |"
+        )
+    lines.append(
+        f"| **GLOBAL** | **{int(m_20_blind['total_real'])}** | **{m_20_blind['total_pred']:.1f}** | {m_20_blind['mae']} | "
+        f"{m_20_blind['wape_pct']}% | **{m_20_forms['total_pred']:.1f}** | {m_20_forms['mae']} | {m_20_forms['wape_pct']}% |"
+    )
 
     lines.extend(
         [

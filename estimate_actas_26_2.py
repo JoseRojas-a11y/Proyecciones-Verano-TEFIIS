@@ -1,12 +1,17 @@
-"""Estimación estadística individualizada por curso y sección de actas 2026-2,
-integrando el **efecto del profesor** (Two-Way Fixed Effects Huber-IRLS Ridge — Opción A).
+"""Estimación estadística desde fuentes por **carrera (`I1..I4`) × sección × docente**
+con selección automática del mejor modelo de regresión (lineal o no lineal) por curso.
 
 Salidas principales:
 - `outputs/docentes/perfil_docentes.csv` (.parquet)
 - `outputs/docentes/perfil_docentes_curso.csv` (.parquet)
+- `outputs/docentes/perfil_cursos_dificultad.csv` (.parquet)
+- `outputs/docentes/perfil_especialidad_curso.csv` (.parquet)
 - `outputs/docentes/resumen_docentes.md`
 - `outputs/estimado_26_2/estimado_actas_2026_2.csv` (.parquet)
+- `outputs/estimado_26_2/estimado_actas_2026_2_especialidad.csv` (.parquet)
 - `outputs/estimado_26_2/estimado_actas_2026_2_seccion.csv` (.parquet)
+- `outputs/estimado_26_2/estimado_actas_2026_2_seccion_especialidad.csv` (.parquet)
+- `outputs/estimado_26_2/estimado_actas_2026_2.xlsx` (4 hojas ejecutivas formateadas)
 - `outputs/estimado_26_2/resumen_estimado_26_2.md`
 - `data/gold/features_verano_26_3_base.parquet` (+ csv/)
 
@@ -17,47 +22,29 @@ Uso:
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 import pandas as pd
 
 import config
-from src.model_docentes import (
-    backtest_professor_effect_26_1,
-    fit_professor_model,
-    fit_residual_gbdt,
-    predict_residual_gbdt,
-    score_section_professors,
+from src.model_cursos_esp import (
+    align_doc_actas_esp,
+    backtest_career_section_26_1,
+    build_real_section_specialty_counts_26_2,
+    infer_section_specialty_shares,
+    predict_esp_sections,
+    prepare_curriculum_aligned_history,
+    select_and_fit_course_models,
 )
+from src.model_docentes import backtest_professor_effect_26_1
 from src.utils_normalize import save_table
 
 OUT_DIR = config.BASE_DIR / "outputs" / "estimado_26_2"
 DOC_OUT_DIR = config.DOCENTES_OUT_DIR
-
-
-def _weighted_ewm_rate(
-    df_hist: pd.DataFrame,
-    num_col: str,
-    den_col: str,
-    target_paridad: str = "-2",
-    decay: float = 0.72,
-    paridad_boost: float = 1.35,
-) -> tuple[float, float, int]:
-    """Calcula tasa ponderada por recencia (EWM) y estacionalidad par/impar."""
-    valid = df_hist[(df_hist[den_col] > 0) & df_hist[num_col].notna()].sort_values("periodo_ord")
-    if valid.empty:
-        return (np.nan, np.nan, 0)
-
-    n = len(valid)
-    recency_w = np.array([decay ** (n - 1 - i) for i in range(n)], dtype=float)
-    season_w = np.where(valid["periodo"].str.endswith(target_paridad), paridad_boost, 1.0)
-    size_w = np.sqrt(valid[den_col].astype(float).values)
-    w = recency_w * season_w * size_w
-
-    rates = (valid[num_col].astype(float).values / valid[den_col].astype(float).values).clip(0.0, 1.0)
-    est = float(np.average(rates, weights=w))
-    std = math.sqrt(max(float(np.average((rates - est) ** 2, weights=w)), 0.0)) if n >= 2 else np.nan
-    return (est, std, n)
 
 
 def _classify_difficulty_profile(
@@ -83,6 +70,7 @@ def _classify_difficulty_profile(
 def _write_docentes_report(
     perfil_doc: pd.DataFrame,
     perfil_cursos: pd.DataFrame,
+    perfil_ec: pd.DataFrame,
     df_est_sec: pd.DataFrame,
     bt: dict[str, object],
 ) -> None:
@@ -90,7 +78,6 @@ def _write_docentes_report(
     cat_counts = perfil_doc["categoria_docente"].value_counts().to_dict()
     est_262_counts = df_est_sec["estado_docente"].value_counts().to_dict()
 
-    # Filtrar docentes con >= 3 secciones para rankings representativos
     rep = perfil_doc[perfil_doc["n_secciones_hist"] >= 3].copy()
     top_comp = rep.sort_values("efecto_docente_global", ascending=False).head(15)
     top_acc = rep.sort_values("efecto_docente_global", ascending=True).head(15)
@@ -110,16 +97,17 @@ def _write_docentes_report(
     lines = [
         "# Clasificación y Efecto Docente — FIIS-UNI (2024-1 a 2026-1 → 2026-2)",
         "",
-        "> **Metodología:** Modelo híbrido **Two-Way Huber-IRLS Ridge (`α_c` por alumnos) + `β_j` equitativo por curso (Alt 4) + GBDT Residual regularizado**: `pct_desa = μ + α_c (curso) + β_j (docente puro) + τ_t (ciclo) + γ_{j,c} (interacción) + g_GBDT(x)`.",
-        f"> Parámetros: `λ_curso={config.DOCENTE_TWOWAY_LAM_CURSO}`, `λ_docente={config.DOCENTE_TWOWAY_LAM_DOCENTE}`, `λ_periodo={config.DOCENTE_TWOWAY_LAM_PERIODO}`, `λ_interacción={config.DOCENTE_TWOWAY_LAM_INTERACCION}`, `huber_delta={config.DOCENTE_TWOWAY_HUBER_DELTA}`, `GBDT(trees={config.DOCENTE_GBDT_N_TREES}, lr={config.DOCENTE_GBDT_LR}, l2={config.DOCENTE_GBDT_L2}, clip=±{config.DOCENTE_GBDT_CLIP*100:.0f}pp)`, `decay={config.DOCENTE_DECAY_RECENCIA}`, bonus nuevo `={config.DOCENTE_BONUS_NUEVO:+.3f}`, 1ra vez `={config.DOCENTE_BONUS_PRIMERA_VEZ_CURSO:+.3f}`.",
+        "> **Metodología:** Modelo híbrido **Two-Way Huber-IRLS Ridge (`α_c` por alumnos) + `β_j` equitativo por curso (Alt 4) + GBDT Residual consciente de carrera** + diferencial intra-sección `δ_{e,c}` Empirical Bayes.",
+        f"> Parámetros: `λ_curso={config.DOCENTE_TWOWAY_LAM_CURSO}`, `λ_docente={config.DOCENTE_TWOWAY_LAM_DOCENTE}`, `λ_periodo={config.DOCENTE_TWOWAY_LAM_PERIODO}`, `λ_interacción={config.DOCENTE_TWOWAY_LAM_INTERACCION}`, `huber_delta={config.DOCENTE_TWOWAY_HUBER_DELTA}`, `δ_global_lam={config.ESP_DELTA_LAM_GLOBAL}`, `δ_curso_lam={config.ESP_DELTA_LAM_CURSO}`, `decay={config.DOCENTE_DECAY_RECENCIA}`, bonus nuevo `={config.DOCENTE_BONUS_NUEVO:+.3f}`, 1ra vez `={config.DOCENTE_BONUS_PRIMERA_VEZ_CURSO:+.3f}`.",
         "",
         "## 1. Resumen de Clasificación",
         "",
         f"- **Docentes históricos perfilados:** `{len(perfil_doc)}`",
+        f"- **Pares `(especialidad, curso)` con diferencial intra-sección estimado:** `{len(perfil_ec)}`",
         f"- **Distribución por categoría global:** `{cat_counts}`",
-        f"- **Cobertura en `26-2` (377 secciones):** `{est_262_counts}`",
+        f"- **Cobertura en `26-2` (`{len(df_est_sec)}` secciones):** `{est_262_counts}`",
         "",
-        "## 2. Validación Temporal (`<= 25-2` → `26-1`)",
+        "## 2. Validación Temporal Docente (`<= 25-2` → `26-1`, nivel sección)",
         "",
         f"Evaluado sobre **`{bt['n_secciones_eval']}` secciones** de `26-1` (`con_historia_en_curso={bt['n_con_historia_en_curso']}`, `primera_vez={bt['n_primera_vez']}`, `nuevos={bt['n_nuevos']}`).",
         "",
@@ -127,7 +115,7 @@ def _write_docentes_report(
         "|---|---:|---:|---:|---:|---:|---:|",
         f"| Baseline (solo curso) | {bp['mae']*100:.2f} pp | {bp['rmse']*100:.2f} pp | {bp['r2']:.4f} | {bc['mae']:.2f} | {bc['rmse']:.2f} | {bc['r2']:.4f} |",
         f"| Two-Way Huber + β_j equitativo (Alt 4 lineal) | {lp.get('mae', dp['mae'])*100:.2f} pp | {lp.get('rmse', dp['rmse'])*100:.2f} pp | {lp.get('r2', dp['r2']):.4f} | {lc.get('mae', dc['mae']):.2f} | {lc.get('rmse', dc['rmse']):.2f} | {lc.get('r2', dc['r2']):.4f} |",
-        f"| **Alt 4 + GBDT Residual (Prod.)** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
+        f"| **Alt 4 + GBDT Residual** | **{dp['mae']*100:.2f} pp** | **{dp['rmse']*100:.2f} pp** | **{dp['r2']:.4f}** | **{dc['mae']:.2f}** | **{dc['rmse']:.2f}** | **{dc['r2']:.4f}** |",
     ]
     if hbp and hdp:
         lines.extend([
@@ -196,12 +184,86 @@ def _write_docentes_report(
     (DOC_OUT_DIR / "resumen_docentes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _export_excel_workbook(
+    path: Path,
+    sheets: dict[str, pd.DataFrame],
+) -> None:
+    """Exporta libro Excel ejecutivo formateado (encabezados, formatos `%`/enteros, auto-ancho)."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for sheet_name, df in sheets.items():
+        ws = wb.create_sheet(title=sheet_name[:31])
+        cols = list(df.columns)
+        # Encabezados
+        for ci, col in enumerate(cols, 1):
+            cell = ws.cell(row=1, column=ci, value=col)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = header_align
+        ws.row_dimensions[1].height = 28
+
+        # Datos
+        for ri, row in enumerate(df.itertuples(index=False, name=None), 2):
+            for ci, val in enumerate(row, 1):
+                if isinstance(val, (np.integer,)):
+                    val = int(val)
+                elif isinstance(val, (np.floating,)):
+                    val = None if np.isnan(val) else float(val)
+                elif pd.isna(val):
+                    val = None
+                cell = ws.cell(row=ri, column=ci, value=val)
+                col_l = cols[ci - 1].lower()
+                if val is not None and isinstance(val, (int, float)):
+                    if "pct_" in col_l or "share_" in col_l or "ocupacion" in col_l or "dificultad_curso_intrinseca" in col_l or "efecto_docente" in col_l or "delta_carrera" in col_l or "cv_mae" in col_l:
+                        cell.number_format = "0.0%"
+                    elif col_l in {"brecha_vs_global_pp"}:
+                        cell.number_format = "+0.0;-0.0;0.0"
+                    elif isinstance(val, int):
+                        cell.number_format = "#,##0"
+                    elif "std_" in col_l or "slope_" in col_l or "ajuste_no_lineal" in col_l:
+                        cell.number_format = "0.000"
+
+        # Auto-ancho razonable + freeze panes + autofilter
+        ws.freeze_panes = "D2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(df) + 1}"
+        for ci, col in enumerate(cols, 1):
+            sample_vals = [str(col)] + [
+                str(v) for v in df[col].dropna().head(40).tolist()
+            ]
+            width = min(max(max(len(s) for s in sample_vals) + 2, 10), 42)
+            ws.column_dimensions[get_column_letter(ci)].width = width
+
+    wb.save(str(path))
+
+
+def _career_label(esps_present: list[str]) -> str:
+    esps = sorted(set(esps_present))
+    if len(esps) >= 2:
+        return "GENERAL"
+    return esps[0] if esps else "SIN_ASIGNAR"
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     DOC_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Cargar datos limpios
+    # 1. Cargar tablas Silver limpias
     dim = pd.read_parquet(config.SILVER_DIR / "dim_cursos.parquet")
+    df_planes = (
+        pd.read_parquet(config.SILVER_DIR / "dim_planes_estudio.parquet")
+        if (config.SILVER_DIR / "dim_planes_estudio.parquet").exists()
+        else pd.DataFrame()
+    )
+    df_res_esp = (
+        pd.read_parquet(config.SILVER_DIR / "dim_resumen_especialidad.parquet")
+        if (config.SILVER_DIR / "dim_resumen_especialidad.parquet").exists()
+        else pd.DataFrame()
+    )
     df_equiv = (
         pd.read_parquet(config.SILVER_DIR / "dim_equivalencias.parquet")
         if (config.SILVER_DIR / "dim_equivalencias.parquet").exists()
@@ -211,51 +273,323 @@ def main() -> None:
     actas_sec = pd.read_parquet(config.SILVER_DIR / "fact_actas_seccion.parquet")
     vac = pd.read_parquet(config.SILVER_DIR / "fact_vacantes_seccion.parquet")
     carga_doc = pd.read_parquet(config.SILVER_DIR / "fact_carga_docentes.parquet")
-    doc_actas = pd.read_parquet(config.SILVER_DIR / "fact_docente_seccion_actas.parquet")
+    doc_actas_sec = pd.read_parquet(config.SILVER_DIR / "fact_docente_seccion_actas.parquet")
+    doc_actas_esp_raw = pd.read_parquet(config.SILVER_DIR / "fact_docente_seccion_esp_actas.parquet")
+    mat_pdf_path = config.SILVER_DIR / "fact_matricula_26_2_seccion_esp.parquet"
+    df_mat_pdf_26_2 = pd.read_parquet(mat_pdf_path) if mat_pdf_path.exists() else pd.DataFrame()
+    mat_res_pdf_path = config.SILVER_DIR / "dim_matricula_26_2_resumen_esp.parquet"
+    df_mat_res_pdf_26_2 = pd.read_parquet(mat_res_pdf_path) if mat_res_pdf_path.exists() else pd.DataFrame()
 
-    # Mapa de equivalencias: codcur_nuevo -> lista de codcur_antiguo
-    equiv_map: dict[str, list[str]] = (
-        df_equiv.groupby("codcur_nuevo")["codcur_antiguo"]
-        .apply(lambda s: sorted(set(s)))
-        .to_dict()
-        if not df_equiv.empty
-        else {}
+    # 2. Alinear historial curricular (CND-001, CND-002, CND-003, equivalencias)
+    hist_esp_full, equiv_map = prepare_curriculum_aligned_history(
+        actas_sec, dim_equiv=df_equiv, max_periodo_ord=261
     )
+    doc_actas_esp = align_doc_actas_esp(doc_actas_esp_raw, max_periodo_ord=261)
 
-    # 2. Entrenar modelo conjunto Two-Way Huber-IRLS + GBDT Residual (<= 26-1) + backtest <= 25-2 -> 26-1
-    perfil_doc, perfil_dc, perfil_cursos = fit_professor_model(
-        doc_actas, max_periodo_ord=261, solo_regulares=True
+    v262_sec = vac[vac["periodo"] == "26-2"].copy()
+    target_courses = sorted(v262_sec["codcur"].unique().tolist())
+
+    # 3. Seleccionar y entrenar modelo individualizado por curso + efecto docente + δ_{e,c} + GBDT esp
+    model_cache: dict[str, object] = {}
+    print("[1/4] Entrenando modelos por curso (CV temporal estricta)...", flush=True)
+    df_sel, artifacts = select_and_fit_course_models(
+        target_courses=target_courses,
+        hist_esp_full=hist_esp_full,
+        doc_actas_sec=doc_actas_sec,
+        doc_actas_esp=doc_actas_esp,
+        dim_cursos=dim,
+        equiv_map=equiv_map,
+        max_periodo_ord=261,
+        n_cv_folds=3,
+        cache=model_cache,
     )
-    gbdt_resid = fit_residual_gbdt(doc_actas, dim, max_periodo_ord=261)
-    bt_doc = backtest_professor_effect_26_1(doc_actas, dim_cursos=dim)
+    perfil_doc = artifacts["perfil_doc"]
+    perfil_dc = artifacts["perfil_dc"]
+    perfil_cursos = artifacts["perfil_cursos"]
+    perfil_ec = artifacts["perfil_ec"]
 
+    # Validación temporal estricta (<= 25-2 -> 26-1)
+    print("[2/4] Ejecutando backtest temporal <= 25-2 -> 26-1...", flush=True)
+    bt_doc = backtest_professor_effect_26_1(doc_actas_sec, dim_cursos=dim)
+    bt_esp = backtest_career_section_26_1(
+        hist_esp_full=hist_esp_full,
+        doc_actas_sec=doc_actas_sec,
+        doc_actas_esp=doc_actas_esp,
+        dim_cursos=dim,
+        equiv_map=equiv_map,
+        cache=model_cache,
+    )
+    print("[3/4] Generando predicciones 26-2 y reconciliando niveles...", flush=True)
+
+    # Guardar perfiles docentes y carrera×curso
     perfil_doc.to_parquet(DOC_OUT_DIR / "perfil_docentes.parquet", index=False)
     perfil_doc.to_csv(DOC_OUT_DIR / "perfil_docentes.csv", index=False, encoding="utf-8-sig")
     perfil_dc.to_parquet(DOC_OUT_DIR / "perfil_docentes_curso.parquet", index=False)
     perfil_dc.to_csv(DOC_OUT_DIR / "perfil_docentes_curso.csv", index=False, encoding="utf-8-sig")
     perfil_cursos.to_parquet(DOC_OUT_DIR / "perfil_cursos_dificultad.parquet", index=False)
     perfil_cursos.to_csv(DOC_OUT_DIR / "perfil_cursos_dificultad.csv", index=False, encoding="utf-8-sig")
+    perfil_ec.to_parquet(DOC_OUT_DIR / "perfil_especialidad_curso.parquet", index=False)
+    perfil_ec.to_csv(DOC_OUT_DIR / "perfil_especialidad_curso.csv", index=False, encoding="utf-8-sig")
 
-    # 3. Estimación base por curso (22-2 .. 26-1, sin efecto docente aún)
-    reg_cur = actas_cur[(~actas_cur["es_verano"]) & (actas_cur["periodo_ord"] <= 261)].copy()
-    reg_sec = actas_sec[
-        (~actas_sec["es_verano"]) & (~actas_sec["es_consolidado"]) & (actas_sec["periodo_ord"] <= 261)
+    # 4. Asignar especialidades (I1..I4) a cada sección de 26-2: PRIORIZAR PDF oficial real 2026-II
+    esp_262_pop = (
+        df_mat_res_pdf_26_2.set_index("especialidad")["alumnos_unicos_pdf"].to_dict()
+        if not df_mat_res_pdf_26_2.empty
+        else (
+            df_res_esp[df_res_esp["periodo"] == "26-2"]
+            .set_index("especialidad")["total_alumnos_unicos"]
+            .to_dict()
+            if not df_res_esp.empty
+            else {}
+        )
+    )
+    pop_weights = {
+        e: float(esp_262_pop.get(e, default_w))
+        for e, default_w in [("I1", 812.0), ("I2", 899.0), ("I3", 242.0), ("I4", 55.0)]
+    }
+
+    if not df_mat_pdf_26_2.empty:
+        print("  -> Usando matrícula REAL por carrera del Informe Oficial de Postmatrícula 2026-II (PDF).", flush=True)
+        df_sec_esp_alloc = build_real_section_specialty_counts_26_2(
+            v_target_sec=v262_sec,
+            df_mat_pdf_esp_sec=df_mat_pdf_26_2,
+            dim_planes=df_planes,
+            pop_weights=pop_weights,
+            target_periodo="26-2",
+            max_ciclo_by_esp={"I4": 2},
+        )
+        fuente_mat_carrera = (
+            "Informe Oficial de Postmatrícula `2026-II` (`07/09/2026`, `2,008` alumnos) "
+            "conciliado con `vacantes_2026-2_consolidado.md` (`24/09/2026`, `11,505` matrículas)"
+        )
+    else:
+        print("  -> [AVISO] PDF 2026-II no encontrado; usando inferencia histórica por sección.", flush=True)
+        i4_261_cohort = float(esp_262_pop.get("I4", 26.0))
+        df_sec_esp_alloc = infer_section_specialty_shares(
+            v_target_sec=v262_sec,
+            actas_sec_aligned=hist_esp_full,
+            dim_planes=df_planes,
+            dim_cursos=dim,
+            pop_weights=pop_weights,
+            target_periodo="26-2",
+            max_periodo_ord=261,
+            i4_cohort=i4_261_cohort,
+            max_ciclo_by_esp={"I4": 2},
+        )
+        df_sec_esp_alloc["matriculados_pdf_07sep"] = np.nan
+        fuente_mat_carrera = "Inferencia histórica por letra de sección (`24-1..26-1`)"
+
+    # 5. Unir carga docente 26-2 y predecir cada fila (codcur, seccion, especialidad)
+    cd_262 = carga_doc[carga_doc["periodo"] == "26-2"][
+        ["codcur", "seccion", "docente_id", "docente_canonico", "dni", "es_placeholder", "es_codocencia"]
     ].copy()
-    reg_cur["prefijo"] = reg_cur["codcur"].str.extract(r"^([A-Z]+)")
+    cd_262["tiene_carga"] = True
 
-    def _group_prior(df_g: pd.DataFrame) -> dict[str, float]:
-        mat_sum = float(df_g["matriculados"].sum())
-        ret_valid = df_g[df_g["retiros_total"].notna() & (df_g["periodo"] != "24-1")]
-        ret_mat = float(ret_valid["matriculados"].sum())
-        p_ret = float(ret_valid["retiros_total"].sum() / ret_mat) if ret_mat > 0 else 0.03
-        p_desa = float(df_g["desaprobados"].sum() / mat_sum) if mat_sum > 0 else 0.15
-        return {"p_ret": p_ret, "p_desa": p_desa}
+    esp_sec_in = df_sec_esp_alloc.merge(cd_262, on=["codcur", "seccion"], how="left")
+    esp_sec_in["tiene_carga"] = esp_sec_in["tiene_carga"].fillna(False).astype(bool)
+    esp_sec_in["es_placeholder"] = esp_sec_in["es_placeholder"].fillna(False).astype(bool)
 
-    global_prior = _group_prior(reg_cur)
-    prefix_priors = {p: _group_prior(grp) for p, grp in reg_cur.groupby("prefijo")}
+    df_est_sec_esp = predict_esp_sections(esp_sec_in, artifacts, dim, target_periodo="26-2")
 
-    v262_sec = vac[vac["periodo"] == "26-2"].copy()
-    v262_cur = (
+    # Añadir metadata de curso (departamento, ciclo_esp, arquetipo)
+    dim_meta_cols = [
+        c for c in [
+            "codcur", "nombre_norm", "prefijo", "departamento",
+            "prereq_1", "prereq_2", "creditos", "arquetipo_verano",
+            "ciclo_i1", "ciclo_i2", "ciclo_i3", "ciclo_i4", "codcur_equivalente_antiguo",
+        ]
+        if c in dim.columns
+    ]
+    dim_meta = dim[dim_meta_cols].set_index("codcur")
+
+    df_est_sec_esp["departamento"] = df_est_sec_esp["codcur"].map(
+        dim_meta["departamento"].to_dict() if "departamento" in dim_meta.columns else {}
+    )
+    df_est_sec_esp["ciclo_esp"] = [
+        int(dim_meta.loc[c, f"ciclo_{e.lower()}"])
+        if (c in dim_meta.index and f"ciclo_{e.lower()}" in dim_meta.columns and pd.notna(dim_meta.loc[c, f"ciclo_{e.lower()}"]))
+        else None
+        for c, e in zip(df_est_sec_esp["codcur"], df_est_sec_esp["especialidad"])
+    ]
+    df_est_sec_esp = df_est_sec_esp.rename(columns={"matriculados": "matriculados_est"})
+
+    # 6. Construir Nivel 2: Sección agregada desde Sección × Especialidad (0 error contable)
+    sel_map_df = df_sel.set_index("codcur")
+    sec_grp_rows: list[dict[str, object]] = []
+    for (cod, sec), grp in df_est_sec_esp.groupby(["codcur", "seccion"]):
+        esps_p = sorted(grp["especialidad"].unique().tolist())
+        m_s = int(grp["matriculados_est"].sum())
+        a_s = int(grp["est_aprobados_p50"].sum())
+        d_s = int(grp["est_desaprobados_p50"].sum())
+        r_s = int(grp["est_retiros_p50"].sum())
+        d_sin = int(grp["est_desa_sin_docente"].sum())
+        p_d_adj = (d_s / m_s) if m_s > 0 else 0.0
+        first = grp.iloc[0]
+        estado_doc = str(first["estado_docente"])
+        std_s = float(sel_map_df.loc[cod, "std_sec_intra"]) if cod in sel_map_df.index else 0.08
+        vol_f = 0.65 if estado_doc == "CON_HISTORIA_EN_CURSO" else (0.85 if estado_doc == "PRIMERA_VEZ_EN_CURSO" else 1.0)
+        std_eff = max(0.03, std_s * vol_f)
+        by_e = grp.set_index("especialidad")
+        row_s: dict[str, object] = {
+            "periodo": "26-2",
+            "codcur": cod,
+            "nombre_curso": first["nombre_curso"],
+            "seccion": sec,
+            "carrera_o_general": _career_label(esps_p),
+            "carreras_en_seccion": "+".join(esps_p),
+            "vacantes": int(first["vacantes"]),
+            "matriculados": m_s,
+            "est_pct_aprob": round(a_s / m_s, 4) if m_s > 0 else 0.0,
+            "est_aprobados_p50": a_s,
+            "est_desaprobados_p50": d_s,
+            "est_pct_desa": round(d_s / m_s, 4) if m_s > 0 else 0.0,
+            "est_retiros_p50": r_s,
+            "est_desa_p10": int(max(0, math.floor(m_s * max(0.0, p_d_adj - 1.28 * std_eff)))),
+            "est_desa_p90": int(min(m_s - r_s, math.ceil(m_s * min(1.0, p_d_adj + 1.28 * std_eff)))),
+        }
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            if e in by_e.index:
+                er = by_e.loc[e]
+                row_s[f"mat_{el}"] = int(er["matriculados_est"])
+                row_s[f"est_pct_aprob_{el}"] = round(float(er["est_pct_aprob"]), 4)
+            else:
+                row_s[f"mat_{el}"] = 0
+                row_s[f"est_pct_aprob_{el}"] = np.nan
+        row_s.update({
+            "modelo_curso": first["modelo_curso"],
+            "docente_id": first["docente_id"],
+            "docente_canonico": first["docente_canonico"],
+            "estado_docente": estado_doc,
+            "categoria_docente_puro": first["categoria_docente_puro"],
+            "categoria_docente": first["categoria_docente"],
+            "indice_dificultad_docente": first["indice_dificultad_docente"],
+            "n_secciones_doc_en_curso": int(first["n_secciones_doc_en_curso"]),
+            "efecto_docente_aplicado": round(float(first["efecto_docente_aplicado"]), 4),
+            "ajuste_no_lineal_gbdt": round(float(np.average(grp["ajuste_no_lineal_gbdt"], weights=grp["matriculados_est"])), 4),
+            "est_desa_sin_docente": d_sin,
+            "delta_docente": d_s - d_sin,
+            "dificultad_curso_intrinseca": round(float(first["dificultad_curso_intrinseca"]), 4) if pd.notna(first["dificultad_curso_intrinseca"]) else np.nan,
+            "categoria_curso_intrinseca": first["categoria_curso_intrinseca"],
+            "origen_share_seccion": first["origen_share_seccion"],
+        })
+        sec_grp_rows.append(row_s)
+
+    df_est_sec = pd.DataFrame(sec_grp_rows)
+    # Preservar secciones con matriculados == 0 de vacantes_26_2 (paridad 1-a-1: 377 secciones)
+    active_sec_keys = set(zip(df_est_sec["codcur"], df_est_sec["seccion"]))
+    zero_sec_df = v262_sec[
+        ~v262_sec.apply(lambda r: (r["codcur"], r["seccion"]) in active_sec_keys, axis=1)
+    ].copy()
+    if not zero_sec_df.empty:
+        zero_sec_rows: list[dict[str, object]] = []
+        cd_map_262 = cd_262.set_index(["codcur", "seccion"]).to_dict("index")
+        for _, zr in zero_sec_df.iterrows():
+            cod_z, sec_z = str(zr["codcur"]), str(zr["seccion"])
+            doc_info = cd_map_262.get((cod_z, sec_z), {})
+            zero_sec_rows.append(
+                {
+                    "periodo": "26-2",
+                    "codcur": cod_z,
+                    "nombre_curso": zr["nombre_curso"],
+                    "seccion": sec_z,
+                    "carrera_o_general": "SIN_MATRICULADOS",
+                    "carreras_en_seccion": "",
+                    "vacantes": int(zr["vacantes"]),
+                    "matriculados": 0,
+                    "est_pct_aprob": np.nan,
+                    "est_aprobados_p50": 0,
+                    "est_desaprobados_p50": 0,
+                    "est_pct_desa": np.nan,
+                    "est_retiros_p50": 0,
+                    "est_desa_p10": 0,
+                    "est_desa_p90": 0,
+                    "mat_i1": 0, "mat_i2": 0, "mat_i3": 0, "mat_i4": 0,
+                    "est_pct_aprob_i1": np.nan, "est_pct_aprob_i2": np.nan,
+                    "est_pct_aprob_i3": np.nan, "est_pct_aprob_i4": np.nan,
+                    "modelo_curso": "SIN_MATRICULADOS",
+                    "docente_id": doc_info.get("docente_id"),
+                    "docente_canonico": doc_info.get("docente_canonico"),
+                    "estado_docente": "SIN_MATRICULADOS",
+                    "categoria_docente_puro": "SIN_MATRICULADOS",
+                    "categoria_docente": "SIN_MATRICULADOS",
+                    "indice_dificultad_docente": np.nan,
+                    "n_secciones_doc_en_curso": 0,
+                    "efecto_docente_aplicado": 0.0,
+                    "ajuste_no_lineal_gbdt": 0.0,
+                    "est_desa_sin_docente": 0,
+                    "delta_docente": 0,
+                    "dificultad_curso_intrinseca": np.nan,
+                    "categoria_curso_intrinseca": "SIN_MATRICULADOS",
+                    "origen_share_seccion": "SIN_MATRICULADOS",
+                }
+            )
+        df_est_sec = pd.concat([df_est_sec, pd.DataFrame(zero_sec_rows)], ignore_index=True)
+    df_est_sec = df_est_sec.sort_values(["codcur", "seccion"]).reset_index(drop=True)
+
+    # 7. Construir Nivel 3: Especialidad × Curso agregando Sección × Especialidad (0 error contable)
+    cur_totals_tmp = (
+        df_est_sec_esp.groupby("codcur", as_index=False)
+        .agg(
+            mat_curso=("matriculados_est", "sum"),
+            aprob_curso=("est_aprobados_p50", "sum"),
+            n_esps_curso=("especialidad", "nunique"),
+        )
+    )
+    cur_totals_tmp["est_pct_aprob_global_curso"] = np.where(
+        cur_totals_tmp["mat_curso"] > 0,
+        (cur_totals_tmp["aprob_curso"] / cur_totals_tmp["mat_curso"]).round(4),
+        0.0,
+    )
+    cur_meta_map = cur_totals_tmp.set_index("codcur").to_dict("index")
+
+    esp_rows: list[dict[str, object]] = []
+    for (esp, cod), grp in df_est_sec_esp.groupby(["especialidad", "codcur"]):
+        me = int(grp["matriculados_est"].sum())
+        ae = int(grp["est_aprobados_p50"].sum())
+        de = int(grp["est_desaprobados_p50"].sum())
+        re_ = int(grp["est_retiros_p50"].sum())
+        cinfo = cur_meta_map[cod]
+        mat_c = int(cinfo["mat_curso"])
+        pct_ap_e = (ae / me) if me > 0 else 0.0
+        pct_ap_g = float(cinfo["est_pct_aprob_global_curso"])
+        es_gen = int(cinfo["n_esps_curso"]) >= 2
+        eff_doc_e = float(np.average(grp["efecto_docente_aplicado"], weights=grp["matriculados_est"]))
+        delta_e_c = float(np.average(grp["delta_carrera_curso"], weights=grp["matriculados_est"]))
+        seccs_str = "+".join(sorted(grp["seccion"].unique().tolist()))
+        first = grp.iloc[0]
+        esp_rows.append(
+            {
+                "periodo": "26-2",
+                "codcur": cod,
+                "nombre_curso": first["nombre_curso"],
+                "especialidad": esp,
+                "carrera_o_general": "GENERAL" if es_gen else esp,
+                "ciclo_esp": int(first["ciclo_esp"]) if pd.notna(first["ciclo_esp"]) else None,
+                "matriculados_est": me,
+                "est_pct_aprob": round(pct_ap_e, 4),
+                "est_aprobados_p50": ae,
+                "est_desaprobados_p50": de,
+                "est_pct_desa": round(de / me, 4) if me > 0 else 0.0,
+                "est_retiros_p50": re_,
+                "share_en_curso": round(me / mat_c, 4) if mat_c > 0 else 0.0,
+                "modelo_curso": first["modelo_curso"],
+                "secciones_carrera": seccs_str,
+                "efecto_docente_carrera": round(eff_doc_e, 4),
+                "delta_carrera_curso": round(delta_e_c, 4),
+                "est_pct_aprob_global_curso": round(pct_ap_g, 4),
+                "brecha_vs_global_pp": round((pct_ap_e - pct_ap_g) * 100.0, 2),
+                "departamento": first["departamento"],
+            }
+        )
+    df_est_esp = (
+        pd.DataFrame(esp_rows)
+        .sort_values(["especialidad", "est_desaprobados_p50", "codcur"], ascending=[True, False, True])
+        .reset_index(drop=True)
+    )
+
+    # 8. Construir Nivel 4: Resumen Ejecutivo por Curso agregando Sección × Especialidad (0 error contable)
+    v262_cur_vac = (
         v262_sec.groupby("codcur", as_index=False)
         .agg(
             nombre_26_2=("nombre_curso", "first"),
@@ -264,369 +598,241 @@ def main() -> None:
             matriculados_26_2=("matriculados", "sum"),
         )
     )
-    v262_cur["ocupacion_26_2"] = np.where(
-        v262_cur["vacantes_26_2"] > 0,
-        (v262_cur["matriculados_26_2"] / v262_cur["vacantes_26_2"]).round(4),
+    v262_cur_vac["ocupacion_26_2"] = np.where(
+        v262_cur_vac["vacantes_26_2"] > 0,
+        (v262_cur_vac["matriculados_26_2"] / v262_cur_vac["vacantes_26_2"]).round(4),
         0.0,
     )
-    dim_keep = [
-        c for c in [
-            "codcur", "nombre_norm", "prefijo", "departamento",
-            "prereq_1", "prereq_2", "creditos", "arquetipo_verano",
-            "ciclo_i1", "ciclo_i2", "ciclo_i3", "ciclo_i4", "codcur_equivalente_antiguo",
-        ]
-        if c in dim.columns
-    ]
-    v262_cur = v262_cur.merge(dim[dim_keep], on="codcur", how="left")
-    v262_cur["prefijo"] = v262_cur["prefijo"].fillna(v262_cur["codcur"].str.extract(r"^([A-Z]+)")[0])
-    v262_cur["arquetipo_verano"] = v262_cur["arquetipo_verano"].fillna("F_NULA_ESTRUCTURAL")
-
-    sec_filt = reg_sec[reg_sec["matriculados"] >= 10].copy()
-    sec_disp = (
-        sec_filt.groupby("codcur", as_index=False)
-        .agg(
-            n_secciones_hist=("seccion", "count"),
-            std_aprob_secciones=("pct_aprob_calc", "std"),
-            min_aprob_seccion=("pct_aprob_calc", "min"),
-            max_aprob_seccion=("pct_aprob_calc", "max"),
-        )
-    )
-
-    M_PRIOR = 40.0
-    course_base_rows = []
-    for _, row in v262_cur.iterrows():
-        cod = row["codcur"]
-        pref = str(row["prefijo"])
-        mat_262 = int(row["matriculados_26_2"])
-        prior = prefix_priors.get(pref, global_prior)
-
-        hist = reg_cur[reg_cur["codcur"] == cod].sort_values("periodo_ord")
-        eq_codes_used: list[str] = []
-        # Si es curso de nueva malla sin actas directas, heredar historial de equivalentes oficiales
-        if hist.empty and cod in equiv_map:
-            eq_candidates = equiv_map[cod]
-            hist_eq_raw = reg_cur[reg_cur["codcur"].isin(eq_candidates)].copy()
-            if not hist_eq_raw.empty:
-                eq_codes_used = sorted(hist_eq_raw["codcur"].unique().tolist())
-                hist = (
-                    hist_eq_raw.groupby(["periodo", "periodo_ord"], as_index=False)
-                    .agg(
-                        matriculados=("matriculados", "sum"),
-                        aprobados=("aprobados", "sum"),
-                        desaprobados=("desaprobados", "sum"),
-                        retiros_total=("retiros_total", lambda s: s.sum(min_count=1)),
-                        mat_i1=("mat_i1", "sum"),
-                        mat_i2=("mat_i2", "sum"),
-                        mat_i3=("mat_i3", "sum"),
-                        mat_i4=("mat_i4", "sum"),
-                    )
-                    .sort_values("periodo_ord")
-                )
-                hist["pct_aprob"] = hist["aprobados"] / hist["matriculados"]
-                hist["pct_desa"] = hist["desaprobados"] / hist["matriculados"]
-
-        hist_ret = hist[hist["retiros_total"].notna() & (hist["periodo"] != "24-1")]
-        total_mat_hist = float(hist["matriculados"].sum()) if not hist.empty else 0.0
-
-        p_ret_raw, _, n_ret = _weighted_ewm_rate(hist_ret, "retiros_total", "matriculados")
-        if n_ret == 0 or np.isnan(p_ret_raw):
-            p_ret_est = prior["p_ret"]
-        else:
-            w_data = total_mat_hist / (total_mat_hist + M_PRIOR)
-            p_ret_est = w_data * p_ret_raw + (1.0 - w_data) * prior["p_ret"]
-        p_ret_est = float(np.clip(p_ret_est, 0.0, 0.25))
-
-        p_desa_raw, std_desa, n_desa = _weighted_ewm_rate(hist, "desaprobados", "matriculados")
-        if n_desa == 0 or np.isnan(p_desa_raw):
-            p_desa_est = prior["p_desa"]
-            std_desa = 0.12
-            metodo = f"prior_prefijo({pref})+docente"
-        else:
-            w_data = total_mat_hist / (total_mat_hist + M_PRIOR)
-            p_desa_est = w_data * p_desa_raw + (1.0 - w_data) * prior["p_desa"]
-            if np.isnan(std_desa):
-                std_desa = 0.10
-            if eq_codes_used:
-                metodo = f"equivalencia({'+'.join(eq_codes_used)})+docente"
-            else:
-                metodo = (
-                    f"ewm_paridad(n={n_desa})+docente"
-                    if w_data >= 0.85
-                    else f"bayes(w={w_data:.2f},n={n_desa})+docente"
-                )
-
-        p_desa_est = float(np.clip(p_desa_est, 0.0, 1.0 - p_ret_est))
-        disp_row = sec_disp[sec_disp["codcur"] == cod]
-        std_sec = float(disp_row["std_aprob_secciones"].iloc[0]) if not disp_row.empty and pd.notna(disp_row["std_aprob_secciones"].iloc[0]) else 0.0
-        min_sec_ap = float(disp_row["min_aprob_seccion"].iloc[0]) if not disp_row.empty and pd.notna(disp_row["min_aprob_seccion"].iloc[0]) else np.nan
-        max_sec_ap = float(disp_row["max_aprob_seccion"].iloc[0]) if not disp_row.empty and pd.notna(disp_row["max_aprob_seccion"].iloc[0]) else np.nan
-
-        if not hist.empty:
-            last_row = hist.iloc[-1]
-            last_per = str(last_row["periodo"])
-            last_pct_ap = float(last_row["pct_aprob"])
-            last_pct_de = float(last_row["pct_desa"])
-            lm = float(last_row["matriculados"]) or 1.0
-            sh_i1 = float(last_row["mat_i1"]) / lm
-            sh_i2 = float(last_row["mat_i2"]) / lm
-            sh_i3 = float(last_row["mat_i3"]) / lm
-            sh_i4 = float(last_row["mat_i4"]) / lm
-        else:
-            last_per = None
-            last_pct_ap = last_pct_de = np.nan
-            sh_i1 = sh_i2 = sh_i3 = sh_i4 = np.nan
-
-        course_base_rows.append(
-            {
-                "periodo": "26-2",
-                "codcur": cod,
-                "nombre_curso": row["nombre_26_2"] or row["nombre_norm"],
-                "prefijo": pref,
-                "departamento": row["departamento"],
-                "arquetipo_verano": row["arquetipo_verano"],
-                "prereq_1": row["prereq_1"],
-                "prereq_2": row["prereq_2"],
-                "creditos": row.get("creditos"),
-                "ciclo_i1": row.get("ciclo_i1"),
-                "ciclo_i2": row.get("ciclo_i2"),
-                "ciclo_i3": row.get("ciclo_i3"),
-                "ciclo_i4": row.get("ciclo_i4"),
-                "codcur_equivalente_antiguo": row.get("codcur_equivalente_antiguo"),
-                "secciones_26_2": int(row["secciones_26_2"]),
-                "vacantes_26_2": int(row["vacantes_26_2"]),
-                "matriculados_26_2": mat_262,
-                "ocupacion_26_2": float(row["ocupacion_26_2"]),
-                "p_ret_base": p_ret_est,
-                "p_desa_base": p_desa_est,
-                "std_desa_ciclo": float(std_desa),
-                "std_aprob_secciones": float(std_sec),
-                "min_aprob_sec_hist": round(min_sec_ap, 4) if pd.notna(min_sec_ap) else None,
-                "max_aprob_sec_hist": round(max_sec_ap, 4) if pd.notna(max_sec_ap) else None,
-                "n_ciclos_hist": n_desa,
-                "total_mat_hist": int(total_mat_hist),
-                "ultimo_periodo_hist": last_per,
-                "ultimo_pct_aprob": round(last_pct_ap, 4) if pd.notna(last_pct_ap) else None,
-                "ultimo_pct_desa": round(last_pct_de, 4) if pd.notna(last_pct_de) else None,
-                "share_i1_hist": round(sh_i1, 3) if pd.notna(sh_i1) else None,
-                "share_i2_hist": round(sh_i2, 3) if pd.notna(sh_i2) else None,
-                "share_i3_hist": round(sh_i3, 3) if pd.notna(sh_i3) else None,
-                "share_i4_hist": round(sh_i4, 3) if pd.notna(sh_i4) else None,
-                "metodo_modelo": metodo,
-            }
-        )
-
-    df_base_cur = pd.DataFrame(course_base_rows)
-    base_map = df_base_cur.set_index("codcur")
-
-    # 4. Unir secciones 26-2 con carga docente 26-2 y puntuar efecto profesor
-    cd_262 = carga_doc[carga_doc["periodo"] == "26-2"][
-        ["codcur", "seccion", "docente_id", "docente_canonico", "dni", "es_placeholder", "es_codocencia"]
-    ].copy()
-    cd_262["tiene_carga"] = True
-
-    sec_merged = v262_sec.merge(cd_262, on=["codcur", "seccion"], how="left")
-    sec_merged["tiene_carga"] = sec_merged["tiene_carga"].fillna(False).astype(bool)
-    sec_merged["es_placeholder"] = sec_merged["es_placeholder"].fillna(False).astype(bool)
-    sec_scored = score_section_professors(sec_merged, perfil_doc, perfil_dc, perfil_cursos)
-    # Predicción base Opción A para alimentar al corrector no lineal GBDT residual (Upgrade 2)
-    sec_scored["p_desa_base_tmp"] = sec_scored["codcur"].map(base_map["p_desa_base"].to_dict()).fillna(0.15)
-    sec_scored["p_ret_base_tmp"] = sec_scored["codcur"].map(base_map["p_ret_base"].to_dict()).fillna(0.03)
-    p_int_vec = sec_scored["dificultad_curso_intrinseca"].fillna(sec_scored["p_desa_base_tmp"]).values
-    sec_scored["pred_base"] = np.clip(
-        p_int_vec + sec_scored["efecto_docente_aplicado"].values,
-        0.0,
-        1.0 - sec_scored["p_ret_base_tmp"].values,
-    )
-    sec_scored["ajuste_no_lineal_gbdt"] = predict_residual_gbdt(gbdt_resid, sec_scored, dim)
-
-    # 5. Calcular estimación por sección CON y SIN efecto docente (+ ajuste no lineal GBDT)
-    sec_rows = []
-    for _, sr in sec_scored.iterrows():
-        cod = sr["codcur"]
-        m_s = int(sr["matriculados"])
-        er = base_map.loc[cod]
-        p_r = float(er["p_ret_base"])
-        p_d_base = float(er["p_desa_base"])
-        p_d_int = float(sr["dificultad_curso_intrinseca"]) if pd.notna(sr["dificultad_curso_intrinseca"]) else p_d_base
-        std_s = float(er["std_aprob_secciones"])
-        eff = float(sr["efecto_docente_aplicado"])
-        adj_nl = float(sr["ajuste_no_lineal_gbdt"])
-        estado_doc = str(sr["estado_docente"])
-
-        # Sin docente (baseline curso)
-        r_s = int(round(m_s * p_r))
-        d_sin = int(round(m_s * p_d_base))
-        if r_s + d_sin > m_s:
-            d_sin = max(0, m_s - r_s)
-
-        # Con docente + ajuste no lineal GBDT (Opción A + Upgrade 2)
-        p_d_adj = float(np.clip(p_d_int + eff + adj_nl, 0.0, 1.0 - p_r))
-        d_con = int(round(m_s * p_d_adj))
-        if r_s + d_con > m_s:
-            d_con = max(0, m_s - r_s)
-        a_con = m_s - r_s - d_con
-
-        # Incertidumbre menor cuando conocemos la historia del profesor en el curso
-        vol_factor = 0.65 if estado_doc == "CON_HISTORIA_EN_CURSO" else (0.85 if estado_doc == "PRIMERA_VEZ_EN_CURSO" else 1.0)
-        std_eff = max(0.03, std_s * vol_factor)
-
-        sec_rows.append(
-            {
-                "periodo": "26-2",
-                "codcur": cod,
-                "nombre_curso": sr["nombre_curso"],
-                "seccion": sr["seccion"],
-                "vacantes": int(sr["vacantes"]),
-                "matriculados": m_s,
-                "dificultad_curso_intrinseca": round(p_d_int, 4),
-                "categoria_curso_intrinseca": sr["categoria_curso_intrinseca"],
-                "docente_id": sr["docente_id"],
-                "docente_canonico": sr["docente_canonico"],
-                "estado_docente": estado_doc,
-                "categoria_docente_puro": sr["categoria_docente_puro"],
-                "categoria_docente": sr["categoria_docente"],
-                "indice_dificultad_docente": sr["indice_dificultad_docente"],
-                "n_secciones_doc_en_curso": int(sr["n_secciones_doc_en_curso"]),
-                "efecto_docente_aplicado": round(eff, 4),
-                "ajuste_no_lineal_gbdt": round(adj_nl, 4),
-                "est_retiros_p50": r_s,
-                "est_desa_sin_docente": d_sin,
-                "est_aprobados_p50": a_con,
-                "est_desaprobados_p50": d_con,
-                "delta_docente": d_con - d_sin,
-                "est_pct_aprob": round(a_con / m_s, 4) if m_s > 0 else 0.0,
-                "est_pct_desa": round(d_con / m_s, 4) if m_s > 0 else 0.0,
-                "est_desa_p10": int(max(0, math.floor(m_s * max(0.0, p_d_adj - 1.28 * std_eff)))),
-                "est_desa_p90": int(min(m_s - r_s, math.ceil(m_s * min(1.0, p_d_adj + 1.28 * std_eff)))),
-            }
-        )
-    df_est_sec = pd.DataFrame(sec_rows).sort_values(["codcur", "seccion"]).reset_index(drop=True)
-
-    # 6. Consolidar de vuelta a nivel curso (154 cursos) preservando exactitud contable
-    sec_agg = (
+    vac_map = v262_cur_vac.set_index("codcur")
+    esp_map_by_cur = {
+        c: g.set_index("especialidad") for c, g in df_est_esp.groupby("codcur")
+    }
+    sec_stats_cur = (
         df_est_sec.groupby("codcur", as_index=False)
         .agg(
-            est_retiros_p50=("est_retiros_p50", "sum"),
-            est_aprobados_p50=("est_aprobados_p50", "sum"),
-            est_desaprobados_p50=("est_desaprobados_p50", "sum"),
-            est_desa_sin_docente_p50=("est_desa_sin_docente", "sum"),
-            est_desa_p10_sum=("est_desa_p10", "sum"),
-            est_desa_p90_sum=("est_desa_p90", "sum"),
             n_secc_docente_nuevo=("estado_docente", lambda s: int((s == "DOCENTE_NUEVO").sum())),
             n_secc_primera_vez=("estado_docente", lambda s: int((s == "PRIMERA_VEZ_EN_CURSO").sum())),
             n_secc_complicado=("categoria_docente", lambda s: int(s.str.contains("COMPLICADO", na=False).sum())),
             n_secc_accesible=("categoria_docente", lambda s: int(s.str.contains("ACCESIBLE", na=False).sum())),
+            est_desa_sin_docente_p50=("est_desa_sin_docente", "sum"),
         )
+        .set_index("codcur")
     )
-    eff_pond = (
-        df_est_sec.groupby("codcur")
-        .apply(
-            lambda g: float(np.average(g["efecto_docente_aplicado"], weights=g["matriculados"]))
-            if g["matriculados"].sum() > 0
-            else 0.0,
-            include_groups=False,
+    perfil_cur_map = perfil_cursos.set_index("codcur") if not perfil_cursos.empty else pd.DataFrame()
+    hist_cur_stats = (
+        hist_esp_full.groupby("codcur", as_index=False)
+        .agg(
+            total_mat_hist=("matriculados", "sum"),
+            ultimo_periodo_hist=("periodo", "last"),
         )
-        .rename("efecto_docente_ponderado")
-        .reset_index()
+        .set_index("codcur")
     )
 
-    df_est = (
-        df_base_cur.merge(sec_agg, on="codcur", how="left")
-        .merge(eff_pond, on="codcur", how="left")
-        .merge(
-            perfil_cursos[["codcur", "dificultad_curso_intrinseca", "categoria_curso_intrinseca"]],
-            on="codcur",
-            how="left",
-        )
-    )
-    df_est["delta_efecto_docente"] = df_est["est_desaprobados_p50"] - df_est["est_desa_sin_docente_p50"]
-    df_est["est_pct_aprob"] = np.where(
-        df_est["matriculados_26_2"] > 0,
-        (df_est["est_aprobados_p50"] / df_est["matriculados_26_2"]).round(4),
-        0.0,
-    )
-    df_est["est_pct_desa"] = np.where(
-        df_est["matriculados_26_2"] > 0,
-        (df_est["est_desaprobados_p50"] / df_est["matriculados_26_2"]).round(4),
-        0.0,
-    )
-    df_est["est_pct_retiro"] = np.where(
-        df_est["matriculados_26_2"] > 0,
-        (df_est["est_retiros_p50"] / df_est["matriculados_26_2"]).round(4),
-        0.0,
-    )
+    cur_rows: list[dict[str, object]] = []
+    for cod, grp in df_est_sec_esp.groupby("codcur"):
+        vr = vac_map.loc[cod]
+        sr = sel_map_df.loc[cod] if cod in sel_map_df.index else None
+        dm = dim_meta.loc[cod] if cod in dim_meta.index else None
+        ss = sec_stats_cur.loc[cod]
+        em = esp_map_by_cur[cod]
 
-    # Banda P10/P90 a nivel curso combinando varianza histórica + ruido binomial
-    p10_list, p90_list, sig_list, perf_list = [], [], [], []
-    for _, r in df_est.iterrows():
-        m = int(r["matriculados_26_2"])
-        p_d = float(r["est_pct_desa"])
-        p_a = float(r["est_pct_aprob"])
-        ret = int(r["est_retiros_p50"])
-        std_c = float(r["std_desa_ciclo"])
-        std_s = float(r["std_aprob_secciones"])
-        if m > 0:
-            se_b = math.sqrt(p_d * (1.0 - p_d) / m)
+        m_tot = int(grp["matriculados_est"].sum())
+        a_tot = int(grp["est_aprobados_p50"].sum())
+        d_tot = int(grp["est_desaprobados_p50"].sum())
+        r_tot = int(grp["est_retiros_p50"].sum())
+        d_sin = int(ss["est_desa_sin_docente_p50"])
+        p_a = (a_tot / m_tot) if m_tot > 0 else 0.0
+        p_d = (d_tot / m_tot) if m_tot > 0 else 0.0
+        p_r = (r_tot / m_tot) if m_tot > 0 else 0.0
+
+        std_c = float(sr["std_ciclo"]) if (sr is not None and pd.notna(sr["std_ciclo"])) else 0.10
+        std_s = float(sr["std_sec_intra"]) if (sr is not None and pd.notna(sr["std_sec_intra"])) else 0.08
+        n_cic = int(sr["n_ciclos_hist"]) if sr is not None else 0
+        if m_tot > 0:
+            se_b = math.sqrt(p_d * (1.0 - p_d) / m_tot)
             sigma_p = math.sqrt((0.85 * std_c) ** 2 + se_b ** 2)
-            p10 = int(max(0, math.floor(m * max(0.0, p_d - 1.2816 * sigma_p))))
-            p90 = int(min(m - ret, math.ceil(m * min(1.0, p_d + 1.2816 * sigma_p))))
+            p10 = int(max(0, math.floor(m_tot * max(0.0, p_d - 1.2816 * sigma_p))))
+            p90 = int(min(m_tot - r_tot, math.ceil(m_tot * min(1.0, p_d + 1.2816 * sigma_p))))
         else:
             sigma_p = 0.0
             p10 = p90 = 0
-        p10_list.append(p10)
-        p90_list.append(p90)
-        sig_list.append(round(sigma_p, 4))
-        perf_list.append(
-            _classify_difficulty_profile(p_a, p_d, std_s, std_c, int(r["n_ciclos_hist"]))
-        )
 
-    df_est["est_desa_p10"] = p10_list
-    df_est["est_desa_p90"] = p90_list
-    df_est["est_aprob_p10"] = (df_est["matriculados_26_2"] - df_est["est_retiros_p50"] - df_est["est_desa_p90"]).clip(lower=0)
-    df_est["est_aprob_p90"] = (df_est["matriculados_26_2"] - df_est["est_retiros_p50"] - df_est["est_desa_p10"]).clip(upper=df_est["matriculados_26_2"])
-    df_est["sigma_tasa_desa"] = sig_list
-    df_est["perfil_dificultad"] = perf_list
-    df_est["efecto_docente_ponderado"] = df_est["efecto_docente_ponderado"].round(4)
+        esps_p = sorted(em.index.tolist())
+        eff_pond = float(np.average(grp["efecto_docente_aplicado"], weights=grp["matriculados_est"]))
+        dif_int = float(perfil_cur_map.loc[cod, "dificultad_curso_intrinseca"]) if (not perfil_cur_map.empty and cod in perfil_cur_map.index) else np.nan
+        cat_int = str(perfil_cur_map.loc[cod, "categoria_curso_intrinseca"]) if (not perfil_cur_map.empty and cod in perfil_cur_map.index) else "SIN_HISTORIA_CURSO"
 
-    # Limpiar columnas internas antes de guardar
-    df_est = df_est.drop(columns=["p_ret_base", "p_desa_base", "std_desa_ciclo", "est_desa_p10_sum", "est_desa_p90_sum"])
-    df_est = df_est.sort_values("est_desaprobados_p50", ascending=False).reset_index(drop=True)
+        crow: dict[str, object] = {
+            "periodo": "26-2",
+            "codcur": cod,
+            "nombre_curso": vr["nombre_26_2"] or (dm["nombre_norm"] if dm is not None else cod),
+            "carrera_o_general": _career_label(esps_p),
+            "carreras_presentes": "+".join(esps_p),
+            "matriculados_26_2": m_tot,
+        }
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"mat_{el}"] = int(em.loc[e, "matriculados_est"]) if e in em.index else 0
+        crow["est_pct_aprob"] = round(p_a, 4)
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"est_pct_aprob_{el}"] = round(float(em.loc[e, "est_pct_aprob"]), 4) if e in em.index else np.nan
+        crow.update({
+            "est_aprobados_p50": a_tot,
+            "est_desaprobados_p50": d_tot,
+            "est_pct_desa": round(p_d, 4),
+            "est_retiros_p50": r_tot,
+            "est_pct_retiro": round(p_r, 4),
+        })
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"est_aprob_{el}"] = int(em.loc[e, "est_aprobados_p50"]) if e in em.index else 0
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"est_desa_{el}"] = int(em.loc[e, "est_desaprobados_p50"]) if e in em.index else 0
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"est_ret_{el}"] = int(em.loc[e, "est_retiros_p50"]) if e in em.index else 0
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"est_pct_desa_{el}"] = round(float(em.loc[e, "est_pct_desa"]), 4) if e in em.index else np.nan
+        for e in config.ESPECIALIDADES:
+            el = e.lower()
+            crow[f"share_{el}"] = round(float(em.loc[e, "share_en_curso"]), 4) if e in em.index else 0.0
 
-    # Orden ejecutivo en estimado por curso: identificación + matriculados + resultados finales primero, luego parámetros
-    lead_cols_cur = [
-        "periodo", "codcur", "nombre_curso", "matriculados_26_2",
-        "est_desaprobados_p50", "est_pct_desa",
-        "est_aprobados_p50", "est_pct_aprob",
-        "est_retiros_p50", "est_pct_retiro",
-        "est_desa_p10", "est_desa_p90", "est_aprob_p10", "est_aprob_p90",
-        "perfil_dificultad", "categoria_curso_intrinseca", "dificultad_curso_intrinseca",
-        "est_desa_sin_docente_p50", "delta_efecto_docente", "efecto_docente_ponderado",
+        crow.update({
+            "modelo_curso": str(sr["modelo_curso"]) if sr is not None else "M5_CONJUNTO_REGULARIZADO_ESP",
+            "cv_mae_modelo_curso": float(sr["cv_mae_modelo_curso"]) if (sr is not None and pd.notna(sr["cv_mae_modelo_curso"])) else np.nan,
+            "est_desa_p10": p10,
+            "est_desa_p90": p90,
+            "est_aprob_p10": max(0, m_tot - r_tot - p90),
+            "est_aprob_p90": min(m_tot, m_tot - r_tot - p10),
+            "perfil_dificultad": _classify_difficulty_profile(p_a, p_d, std_s, std_c, n_cic),
+            "categoria_curso_intrinseca": cat_int,
+            "dificultad_curso_intrinseca": round(dif_int, 4) if pd.notna(dif_int) else np.nan,
+            "efecto_docente_ponderado": round(eff_pond, 4),
+            "est_desa_sin_docente_p50": d_sin,
+            "delta_efecto_docente": d_tot - d_sin,
+            "n_secc_docente_nuevo": int(ss["n_secc_docente_nuevo"]),
+            "n_secc_primera_vez": int(ss["n_secc_primera_vez"]),
+            "n_secc_complicado": int(ss["n_secc_complicado"]),
+            "n_secc_accesible": int(ss["n_secc_accesible"]),
+            "std_aprob_secciones": round(std_s, 4),
+            "std_ciclo_hist": round(std_c, 4),
+            "slope_logit_hist": float(sr["slope_logit"]) if sr is not None else 0.0,
+            "paridad_diff_hist": float(sr["paridad_diff"]) if sr is not None else 0.0,
+            "equivalencia_usada": str(sr["equivalencia_usada"]) if sr is not None else "",
+            "n_ciclos_hist": n_cic,
+            "total_mat_hist": int(hist_cur_stats.loc[cod, "total_mat_hist"]) if cod in hist_cur_stats.index else 0,
+            "ultimo_periodo_hist": str(hist_cur_stats.loc[cod, "ultimo_periodo_hist"]) if cod in hist_cur_stats.index else None,
+            "secciones_26_2": int(vr["secciones_26_2"]),
+            "vacantes_26_2": int(vr["vacantes_26_2"]),
+            "ocupacion_26_2": float(vr["ocupacion_26_2"]),
+            "sigma_tasa_desa": round(sigma_p, 4),
+            "prefijo": dm["prefijo"] if (dm is not None and "prefijo" in dm.index) else None,
+            "departamento": dm["departamento"] if (dm is not None and "departamento" in dm.index) else None,
+            "arquetipo_verano": dm["arquetipo_verano"] if (dm is not None and "arquetipo_verano" in dm.index) else "F_NULA_ESTRUCTURAL",
+            "prereq_1": dm["prereq_1"] if (dm is not None and "prereq_1" in dm.index) else None,
+            "prereq_2": dm["prereq_2"] if (dm is not None and "prereq_2" in dm.index) else None,
+            "creditos": dm["creditos"] if (dm is not None and "creditos" in dm.index) else None,
+            "ciclo_i1": dm["ciclo_i1"] if (dm is not None and "ciclo_i1" in dm.index) else None,
+            "ciclo_i2": dm["ciclo_i2"] if (dm is not None and "ciclo_i2" in dm.index) else None,
+            "ciclo_i3": dm["ciclo_i3"] if (dm is not None and "ciclo_i3" in dm.index) else None,
+            "ciclo_i4": dm["ciclo_i4"] if (dm is not None and "ciclo_i4" in dm.index) else None,
+            "codcur_equivalente_antiguo": dm["codcur_equivalente_antiguo"] if (dm is not None and "codcur_equivalente_antiguo" in dm.index) else None,
+        })
+        cur_rows.append(crow)
+
+    df_est = pd.DataFrame(cur_rows)
+    # Preservar cursos con matriculados_26_2 == 0 (paridad 1-a-1: 154 cursos con vacantes 26-2 y Gold)
+    active_cur_keys = set(df_est["codcur"].astype(str))
+    zero_cur_df = v262_cur_vac[~v262_cur_vac["codcur"].astype(str).isin(active_cur_keys)].copy()
+    if not zero_cur_df.empty:
+        zero_cur_rows: list[dict[str, object]] = []
+        for _, zr in zero_cur_df.iterrows():
+            cod_z = str(zr["codcur"])
+            dm = dim_meta.loc[cod_z] if cod_z in dim_meta.index else None
+            zrow: dict[str, object] = {
+                "periodo": "26-2",
+                "codcur": cod_z,
+                "nombre_curso": zr["nombre_26_2"] or (dm["nombre_norm"] if dm is not None else cod_z),
+                "carrera_o_general": "SIN_MATRICULADOS",
+                "carreras_presentes": "",
+                "matriculados_26_2": 0,
+                "mat_i1": 0, "mat_i2": 0, "mat_i3": 0, "mat_i4": 0,
+                "est_pct_aprob": np.nan,
+                "est_pct_aprob_i1": np.nan, "est_pct_aprob_i2": np.nan,
+                "est_pct_aprob_i3": np.nan, "est_pct_aprob_i4": np.nan,
+                "est_aprobados_p50": 0,
+                "est_desaprobados_p50": 0,
+                "est_pct_desa": np.nan,
+                "est_retiros_p50": 0,
+                "est_pct_retiro": np.nan,
+                "est_aprob_i1": 0, "est_aprob_i2": 0, "est_aprob_i3": 0, "est_aprob_i4": 0,
+                "est_desa_i1": 0, "est_desa_i2": 0, "est_desa_i3": 0, "est_desa_i4": 0,
+                "est_ret_i1": 0, "est_ret_i2": 0, "est_ret_i3": 0, "est_ret_i4": 0,
+                "est_pct_desa_i1": np.nan, "est_pct_desa_i2": np.nan,
+                "est_pct_desa_i3": np.nan, "est_pct_desa_i4": np.nan,
+                "share_i1": 0.0, "share_i2": 0.0, "share_i3": 0.0, "share_i4": 0.0,
+                "modelo_curso": "SIN_MATRICULADOS",
+                "cv_mae_modelo_curso": np.nan,
+                "est_desa_p10": 0, "est_desa_p90": 0,
+                "est_aprob_p10": 0, "est_aprob_p90": 0,
+                "perfil_dificultad": "SIN_MATRICULADOS",
+                "categoria_curso_intrinseca": "SIN_MATRICULADOS",
+                "dificultad_curso_intrinseca": np.nan,
+                "efecto_docente_ponderado": 0.0,
+                "est_desa_sin_docente_p50": 0,
+                "delta_efecto_docente": 0,
+                "n_secc_docente_nuevo": 0,
+                "n_secc_primera_vez": 0,
+                "n_secc_complicado": 0,
+                "n_secc_accesible": 0,
+                "std_aprob_secciones": 0.0,
+                "std_ciclo_hist": 0.0,
+                "slope_logit_hist": 0.0,
+                "paridad_diff_hist": 0.0,
+                "equivalencia_usada": "",
+                "n_ciclos_hist": 0,
+                "total_mat_hist": 0,
+                "ultimo_periodo_hist": None,
+                "secciones_26_2": int(zr["secciones_26_2"]),
+                "vacantes_26_2": int(zr["vacantes_26_2"]),
+                "ocupacion_26_2": float(zr["ocupacion_26_2"]),
+                "sigma_tasa_desa": 0.0,
+                "prefijo": dm["prefijo"] if (dm is not None and "prefijo" in dm.index) else None,
+                "departamento": dm["departamento"] if (dm is not None and "departamento" in dm.index) else None,
+                "arquetipo_verano": dm["arquetipo_verano"] if (dm is not None and "arquetipo_verano" in dm.index) else "F_NULA_ESTRUCTURAL",
+                "prereq_1": dm["prereq_1"] if (dm is not None and "prereq_1" in dm.index) else None,
+                "prereq_2": dm["prereq_2"] if (dm is not None and "prereq_2" in dm.index) else None,
+                "creditos": dm["creditos"] if (dm is not None and "creditos" in dm.index) else None,
+                "ciclo_i1": dm["ciclo_i1"] if (dm is not None and "ciclo_i1" in dm.index) else None,
+                "ciclo_i2": dm["ciclo_i2"] if (dm is not None and "ciclo_i2" in dm.index) else None,
+                "ciclo_i3": dm["ciclo_i3"] if (dm is not None and "ciclo_i3" in dm.index) else None,
+                "ciclo_i4": dm["ciclo_i4"] if (dm is not None and "ciclo_i4" in dm.index) else None,
+                "codcur_equivalente_antiguo": dm["codcur_equivalente_antiguo"] if (dm is not None and "codcur_equivalente_antiguo" in dm.index) else None,
+            }
+            zero_cur_rows.append(zrow)
+        df_est = pd.concat([df_est, pd.DataFrame(zero_cur_rows)], ignore_index=True)
+    df_est = df_est.sort_values(["est_desaprobados_p50", "matriculados_26_2", "codcur"], ascending=[False, False, True]).reset_index(drop=True)
+
+    # Orden limpio para la tabla granular Sección × Especialidad
+    se_cols = [
+        "periodo", "codcur", "nombre_curso", "seccion", "especialidad", "ciclo_esp",
+        "matriculados_est", "matriculados_pdf_07sep", "mat_seccion", "share_esp_en_seccion", "n_esp_en_seccion",
+        "est_pct_aprob", "est_aprobados_p50", "est_desaprobados_p50", "est_pct_desa", "est_retiros_p50",
+        "modelo_curso", "docente_canonico", "estado_docente", "categoria_docente_puro", "categoria_docente",
+        "efecto_docente_aplicado", "delta_carrera_curso", "ajuste_no_lineal_gbdt",
+        "dificultad_curso_intrinseca", "categoria_curso_intrinseca",
+        "origen_share_seccion", "departamento", "vacantes",
     ]
-    ordered_cols_cur = [c for c in lead_cols_cur if c in df_est.columns] + [
-        c for c in df_est.columns if c not in lead_cols_cur
-    ]
-    df_est = df_est[ordered_cols_cur].copy()
+    df_est_sec_esp_out = df_est_sec_esp[[c for c in se_cols if c in df_est_sec_esp.columns]].copy()
 
-    # Añadir perfil de dificultad a nivel sección y reordenar columnas con resultados al inicio
+    # Añadir perfil de dificultad a nivel sección
     perf_map = df_est.set_index("codcur")["perfil_dificultad"].to_dict()
     df_est_sec["perfil_dificultad"] = df_est_sec["codcur"].map(perf_map)
-    lead_cols_sec = [
-        "periodo", "codcur", "nombre_curso", "seccion", "vacantes", "matriculados",
-        "est_desaprobados_p50", "est_pct_desa",
-        "est_aprobados_p50", "est_pct_aprob",
-        "est_retiros_p50",
-        "est_desa_p10", "est_desa_p90",
-        "perfil_dificultad",
-        "docente_canonico", "categoria_docente_puro", "categoria_docente", "estado_docente",
-        "efecto_docente_aplicado", "ajuste_no_lineal_gbdt", "est_desa_sin_docente", "delta_docente",
-        "dificultad_curso_intrinseca", "categoria_curso_intrinseca",
-    ]
-    ordered_cols_sec = [c for c in lead_cols_sec if c in df_est_sec.columns] + [
-        c for c in df_est_sec.columns if c not in lead_cols_sec
-    ]
-    df_est_sec = df_est_sec[ordered_cols_sec].copy()
 
-    # 7. Tabla Gold `features_verano_26_3_base` lista para el censo 26-3
+    # 9. Tabla Gold `features_verano_26_3_base` lista para el censo 26-3
     aprob_262_map = df_est.set_index("codcur")["est_aprobados_p50"].to_dict()
     a261 = actas_cur[actas_cur["periodo"] == "26-1"].set_index("codcur")
     aprob_261_map = a261["aprobados"].to_dict()
@@ -662,16 +868,30 @@ def main() -> None:
     f263["censo_26_3_niv"] = np.nan
     f263["censo_26_3_adel"] = np.nan
 
-    # 8. Guardar outputs
+    # 10. Guardar CSV, Parquet, Excel formateado y Gold
     df_est.to_parquet(OUT_DIR / "estimado_actas_2026_2.parquet", index=False)
     df_est.to_csv(OUT_DIR / "estimado_actas_2026_2.csv", index=False, encoding="utf-8-sig")
+    df_est_esp.to_parquet(OUT_DIR / "estimado_actas_2026_2_especialidad.parquet", index=False)
+    df_est_esp.to_csv(OUT_DIR / "estimado_actas_2026_2_especialidad.csv", index=False, encoding="utf-8-sig")
     df_est_sec.to_parquet(OUT_DIR / "estimado_actas_2026_2_seccion.parquet", index=False)
     df_est_sec.to_csv(OUT_DIR / "estimado_actas_2026_2_seccion.csv", index=False, encoding="utf-8-sig")
+    df_est_sec_esp_out.to_parquet(OUT_DIR / "estimado_actas_2026_2_seccion_especialidad.parquet", index=False)
+    df_est_sec_esp_out.to_csv(OUT_DIR / "estimado_actas_2026_2_seccion_especialidad.csv", index=False, encoding="utf-8-sig")
     save_table(f263, "features_verano_26_3_base", out_dir=config.DATA_DIR / "gold")
 
-    _write_docentes_report(perfil_doc, perfil_cursos, df_est_sec, bt_doc)
+    _export_excel_workbook(
+        OUT_DIR / "estimado_actas_2026_2.xlsx",
+        {
+            "Resumen_Cursos": df_est,
+            "Por_Especialidad": df_est_esp,
+            "Por_Seccion": df_est_sec,
+            "Seccion_x_Especialidad": df_est_sec_esp_out,
+        },
+    )
 
-    # 9. Reporte Markdown estimado 26-2
+    _write_docentes_report(perfil_doc, perfil_cursos, perfil_ec, df_est_sec, bt_doc)
+
+    # 11. Reporte Markdown ejecutivo estimado 26-2
     tot_m = int(df_est["matriculados_26_2"].sum())
     tot_a = int(df_est["est_aprobados_p50"].sum())
     tot_d = int(df_est["est_desaprobados_p50"].sum())
@@ -679,76 +899,134 @@ def main() -> None:
     tot_r = int(df_est["est_retiros_p50"].sum())
     tot_d10 = int(df_est["est_desa_p10"].sum())
     tot_d90 = int(df_est["est_desa_p90"].sum())
-    perf_cnt = df_est["perfil_dificultad"].value_counts().to_dict()
+    modelo_cnt = df_est["modelo_curso"].value_counts().to_dict()
+    gen_cnt = int((df_est["carrera_o_general"] == "GENERAL").sum())
 
-    top_desa = df_est.head(20)
-    top_impact = df_est.reindex(df_est["delta_efecto_docente"].abs().sort_values(ascending=False).index).head(15)
+    l1 = bt_esp["nivel_esp_sec"]
+    l2 = bt_esp["nivel_esp_curso"]
+    l3 = bt_esp["nivel_seccion"]
 
-    bp = bt_doc["baseline_pct_desa"]
-    dp = bt_doc["con_docente_pct_desa"]
-
+    origen_mat_cnt = (
+        df_est_sec_esp_out.groupby("origen_share_seccion")["matriculados_est"].sum().to_dict()
+    )
     lines = [
-        "# Estimación de Actas Finales `2026-2` (Curso + Efecto Docente)",
+        "# Estimación de Actas Finales `2026-2` — Modelado por Carrera × Sección × Docente + Modelo Individual por Curso",
         "",
-        "> **Base:** `vacantes_2026-2_consolidado.md` (`24/09/2026`: **154 cursos / 377 secciones / 11,505 matrículas-curso / 1,854 alumnos únicos**).  ",
-        "> **Efecto profesor:** Modelo híbrido **Two-Way Huber-IRLS + `β_j` equitativo por curso (Alt 4) + GBDT Residual** (`data/raw/cargas_horarias/` `24-1..26-2`) integrado sección por sección antes de consolidar a curso.  ",
-        f"> **Validación `<=25-2 → 26-1`:** MAE `% desap` `{bp['mae']*100:.2f} pp` (solo curso) → **`{dp['mae']*100:.2f} pp`** (con docente) | R² `{bp['r2']:.4f}` → **`{dp['r2']:.4f}`**.",
+        f"> **Matrícula por carrera × sección:** {fuente_mat_carrera}.  ",
+        f"> **Cobertura por origen (`matriculados_est`):** `{origen_mat_cnt}`.  ",
+        "> **Base de totales consolidados:** `vacantes_2026-2_consolidado.md` (`24/09/2026`: **154 cursos / 377 secciones / 11,505 matrículas-curso**).  ",
+        "> **Arquitectura:** Predicción bottom-up desde `(codcur, seccion, especialidad)` usando matrícula real por carrera en cada sección, efecto puro docente (`Two-Way Huber-IRLS + β_j equitativo`), diferencial intra-sección `δ_{e,c}` Empirical Bayes, corrector no lineal `GBDT` consciente de carrera y selección automática CV de 7 familias de regresión (lineales y no lineales) **por curso**.  ",
+        "> **Cambios curriculares respetados:** `CND-001` (`SW601` eliminado en `I3`), `CND-002` (`SW401 → SI405` con herencia de historia en `I3`), `CND-003` (`SI501=IO I / SI601=IO II`) y `dim_equivalencias`.  ",
+        "> **Archivo ejecutivo Excel:** `outputs/estimado_26_2/estimado_actas_2026_2.xlsx` (4 hojas formateadas).",
         "",
-        "## 1. Totales Proyectados `2026-2`",
+        "## 1. Totales Proyectados `2026-2` (Reconciliación Exacta: Error `0`)",
         "",
+        f"- **Cursos:** `{len(df_est)}` (`{gen_cnt}` `GENERAL` con `>=2` carreras | `{len(df_est) - gen_cnt}` de especialidad única)",
+        f"- **Secciones:** `{len(df_est_sec)}` (`{len(df_est_sec_esp_out)}` celdas `seccion × especialidad`)",
         f"- **Matrículas-curso (`26-2`):** `{tot_m:,}`",
-        f"- **Aprobados estimados (P50):** `{tot_a:,}` (`{tot_a/tot_m*100:.1f}%`)",
-        f"- **Desaprobados sin docente (baseline):** `{tot_d_sin:,}` (`{tot_d_sin/tot_m*100:.1f}%`)",
-        f"- **Desaprobados CON docente (P50):** `{tot_d:,}` (`{tot_d/tot_m*100:.1f}%`, Δ = `{tot_d - tot_d_sin:+d}`) — **banda P10–P90:** `[{tot_d10:,} – {tot_d90:,}]`",
+        f"- **Aprobados estimados (P50):** **`{tot_a:,}` (`{tot_a/tot_m*100:.1f}%`)**",
+        f"- **Desaprobados estimados (P50):** **`{tot_d:,}` (`{tot_d/tot_m*100:.1f}%`)** — banda `P10–P90`: `[{tot_d10:,} – {tot_d90:,}]` (sin docente/GBDT/δ: `{tot_d_sin:,}`, Δ=`{tot_d - tot_d_sin:+d}`)",
         f"- **Retiros estimados (P50):** `{tot_r:,}` (`{tot_r/tot_m*100:.1f}%`)",
-        f"- **Perfiles de dificultad:** `{perf_cnt}`",
         "",
-        "## 2. Top 20 Cursos con Más Desaprobados Estimados (Con Efecto Docente)",
+        "## 2. Resumen Desagregado por Especialidad (`I1..I4`)",
         "",
-        "| Curso | Nombre | Arq | Mat | Ret | Aprob | Sin Doc | **Con Doc P50** | Δ Doc | P10–P90 | `% Desap` | Ef. Pond. |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Especialidad | Cursos c/matrícula | Matrículas `26-2` | `% Aprob` | Aprobados P50 | Desaprobados P50 | `% Desap` | Retiros P50 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for _, r in top_desa.iterrows():
+    for e in config.ESPECIALIDADES:
+        sub_e = df_est_esp[df_est_esp["especialidad"] == e]
+        me = int(sub_e["matriculados_est"].sum())
+        ae = int(sub_e["est_aprobados_p50"].sum())
+        de = int(sub_e["est_desaprobados_p50"].sum())
+        re_ = int(sub_e["est_retiros_p50"].sum())
         lines.append(
-            f"| `{r['codcur']}` | {str(r['nombre_curso'])[:45]} | `{r['arquetipo_verano'][:1]}` | "
-            f"{int(r['matriculados_26_2'])} | {int(r['est_retiros_p50'])} | {int(r['est_aprobados_p50'])} | "
-            f"{int(r['est_desa_sin_docente_p50'])} | **{int(r['est_desaprobados_p50'])}** | "
-            f"{int(r['delta_efecto_docente']):+d} | {int(r['est_desa_p10'])}–{int(r['est_desa_p90'])} | "
-            f"{r['est_pct_desa']*100:.1f}% | {r['efecto_docente_ponderado']*100:+.1f} pp |"
+            f"| **`{e}`** | {len(sub_e)} | {me:,} | {ae/me*100 if me else 0:.1f}% | {ae:,} | **{de:,}** | {de/me*100 if me else 0:.1f}% | {re_:,} |"
+        )
+    lines.append(
+        f"| **GLOBAL** | {len(df_est)} | **{tot_m:,}** | **{tot_a/tot_m*100:.1f}%** | **{tot_a:,}** | **{tot_d:,}** | **{tot_d/tot_m*100:.1f}%** | **{tot_r:,}** |"
+    )
+
+    lines.extend([
+        "",
+        "## 3. Validación Temporal Estricta (`<= 25-2 → 26-1`) en 3 Niveles",
+        "",
+        "| Nivel de evaluación | n | Baseline (tasa curso uniforme) MAE | **Nuevo Modelo MAE** | Baseline R² | **Nuevo Modelo R²** |",
+        "|---|---:|---:|---:|---:|---:|",
+        f"| `(especialidad, curso, seccion)` `% desa` | {bt_esp['n_esp_sec_eval']} | {l1['baseline_pct_desa']['mae']*100:.2f} pp | **{l1['nuevo_pct_desa']['mae']*100:.2f} pp** | {l1['baseline_pct_desa']['r2']:.4f} | **{l1['nuevo_pct_desa']['r2']:.4f}** |",
+        f"| `(especialidad, curso)` `% desa` (todos) | {bt_esp['n_esp_cur_eval']} | {l2['baseline_pct_desa']['mae']*100:.2f} pp | **{l2['nuevo_pct_desa']['mae']*100:.2f} pp** | {l2['baseline_pct_desa']['r2']:.4f} | **{l2['nuevo_pct_desa']['r2']:.4f}** |",
+        f"| `(especialidad, curso)` `% desa` (**solo GENERALES**) | {bt_esp['n_esp_cur_generales_eval']} | {l2['generales_baseline_pct_desa']['mae']*100:.2f} pp | **{l2['generales_nuevo_pct_desa']['mae']*100:.2f} pp** | {l2['generales_baseline_pct_desa']['r2']:.4f} | **{l2['generales_nuevo_pct_desa']['r2']:.4f}** |",
+        f"| `(especialidad, curso)` `# desap` | {bt_esp['n_esp_cur_eval']} | {l2['baseline_conteo_desa']['mae']:.2f} | **{l2['nuevo_conteo_desa']['mae']:.2f}** | {l2['baseline_conteo_desa']['r2']:.4f} | **{l2['nuevo_conteo_desa']['r2']:.4f}** |",
+        f"| `(curso, seccion)` `% desa` | {bt_esp['n_secciones_eval']} | {l3['baseline_pct_desa']['mae']*100:.2f} pp | **{l3['nuevo_pct_desa']['mae']*100:.2f} pp** | {l3['baseline_pct_desa']['r2']:.4f} | **{l3['nuevo_pct_desa']['r2']:.4f}** |",
+        f"| `(curso, seccion)` `# desap` | {bt_esp['n_secciones_eval']} | {l3['baseline_conteo_desa']['mae']:.2f} | **{l3['nuevo_conteo_desa']['mae']:.2f}** | {l3['baseline_conteo_desa']['r2']:.4f} | **{l3['nuevo_conteo_desa']['r2']:.4f}** |",
+        "",
+        "## 4. Familias de Regresión Seleccionadas por Curso (`26-2`)",
+        "",
+        "| Familia de modelo | # Cursos |",
+        "|---|---:|",
+    ])
+    for fam, cnt in sorted(modelo_cnt.items()):
+        lines.append(f"| `{fam}` | {cnt} |")
+
+    key_gen = ["FB101", "BMA01", "BMA02", "BMA03", "BQU01", "BFI01", "FB305", "SI205", "SI501", "BIC01"]
+    lines.extend([
+        "",
+        "## 5. Cursos Generales Clave — `% Aprobación` Diferenciado por Carrera (`26-2`)",
+        "",
+        "| Código | Curso | Modelo | Mat | `% Aprob I1` | `% Aprob I2` | `% Aprob I3` | `% Aprob I4` | **`% Aprob Global`** | Aprob | Desap |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    def _fmt_pct_cell(val: object) -> str:
+        return f"{float(val)*100:.1f}%" if pd.notna(val) else "—"
+
+    for cod in key_gen:
+        sub = df_est[df_est["codcur"] == cod]
+        if sub.empty:
+            continue
+        r = sub.iloc[0]
+        lines.append(
+            f"| `{cod}` | {str(r['nombre_curso'])[:32]} | `{r['modelo_curso']}` | {int(r['matriculados_26_2'])} | "
+            f"{_fmt_pct_cell(r['est_pct_aprob_i1'])} | {_fmt_pct_cell(r['est_pct_aprob_i2'])} | "
+            f"{_fmt_pct_cell(r['est_pct_aprob_i3'])} | {_fmt_pct_cell(r['est_pct_aprob_i4'])} | "
+            f"**{r['est_pct_aprob']*100:.1f}%** | {int(r['est_aprobados_p50'])} | {int(r['est_desaprobados_p50'])} |"
         )
 
     lines.extend([
         "",
-        "## 3. Top 15 Cursos Más Impactados por el Efecto Docente en `26-2`",
+        "## 6. Top 20 Cursos con Más Desaprobados Estimados (`26-2`)",
         "",
-        "| Curso | Nombre | Mat | Sin Doc | Con Doc | **Δ Doc** | Ef. Pond. | Secc Comp. | Secc Acc. | Secc Nuevos |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Curso | Nombre | Alcance | Modelo | Mat | `% Aprob` | Aprob | **Desap P50** | `% Desap` | Ret | P10–P90 |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for _, r in top_impact.iterrows():
+    for _, r in df_est.head(20).iterrows():
         lines.append(
-            f"| `{r['codcur']}` | {str(r['nombre_curso'])[:30]} | {int(r['matriculados_26_2'])} | "
-            f"{int(r['est_desa_sin_docente_p50'])} | {int(r['est_desaprobados_p50'])} | "
-            f"**{int(r['delta_efecto_docente']):+d}** | {r['efecto_docente_ponderado']*100:+.1f} pp | "
-            f"{int(r['n_secc_complicado'])} | {int(r['n_secc_accesible'])} | {int(r['n_secc_docente_nuevo'])} |"
+            f"| `{r['codcur']}` | {str(r['nombre_curso'])[:36]} | `{r['carrera_o_general']}` | `{r['modelo_curso'][:14]}` | "
+            f"{int(r['matriculados_26_2'])} | {r['est_pct_aprob']*100:.1f}% | {int(r['est_aprobados_p50'])} | "
+            f"**{int(r['est_desaprobados_p50'])}** | {r['est_pct_desa']*100:.1f}% | {int(r['est_retiros_p50'])} | "
+            f"{int(r['est_desa_p10'])}–{int(r['est_desa_p90'])} |"
         )
 
     (OUT_DIR / "resumen_estimado_26_2.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # Consola resumen
-    print("=== ESTIMACIÓN ACTAS 2026-2 (CON EFECTO DOCENTE) ===")
-    print(f"Cursos: {len(df_est)} | Secciones: {len(df_est_sec)} | Matrículas: {tot_m:,}")
-    print(f"Aprobados P50:          {tot_a:,} ({tot_a/tot_m*100:.1f}%)")
-    print(f"Desaprobados sin doc.:  {tot_d_sin:,} ({tot_d_sin/tot_m*100:.1f}%)")
-    print(f"Desaprobados CON doc.:  {tot_d:,} ({tot_d/tot_m*100:.1f}%)  [delta={tot_d - tot_d_sin:+d}, P10={tot_d10:,}, P90={tot_d90:,}]")
-    print(f"Retiros P50:            {tot_r:,} ({tot_r/tot_m*100:.1f}%)")
-    print(f"\nBacktest <=25-2 -> 26-1 (n={bt_doc['n_secciones_eval']} secc, con_hist={bt_doc['n_con_historia_en_curso']}):")
-    print(f"  Baseline  %desa: MAE={bp['mae']*100:.2f}pp RMSE={bp['rmse']*100:.2f}pp R2={bp['r2']:.4f}")
-    print(f"  Con Doc.  %desa: MAE={dp['mae']*100:.2f}pp RMSE={dp['rmse']*100:.2f}pp R2={dp['r2']:.4f}")
-    print(f"  Baseline  #desap: MAE={bt_doc['baseline_conteo']['mae']:.2f} RMSE={bt_doc['baseline_conteo']['rmse']:.2f} R2={bt_doc['baseline_conteo']['r2']:.4f}")
-    print(f"  Con Doc.  #desap: MAE={bt_doc['con_docente_conteo']['mae']:.2f} RMSE={bt_doc['con_docente_conteo']['rmse']:.2f} R2={bt_doc['con_docente_conteo']['r2']:.4f}")
-    if bt_doc.get("con_hist_baseline_pct"):
-        hb, hd = bt_doc["con_hist_baseline_pct"], bt_doc["con_hist_docente_pct"]
-        print(f"  [Solo con historia en curso] %desa MAE={hb['mae']*100:.2f}pp -> {hd['mae']*100:.2f}pp | R2={hb['r2']:.4f} -> {hd['r2']:.4f}")
+    print("=== ESTIMACIÓN ACTAS 2026-2 (CARRERA × SECCIÓN × DOCENTE + MODELO POR CURSO) ===")
+    print(f"Cursos: {len(df_est)} ({gen_cnt} GENERAL) | Secciones: {len(df_est_sec)} | Celdas esp×secc: {len(df_est_sec_esp_out)} | Matrículas: {tot_m:,}")
+    print(f"Aprobados P50:    {tot_a:,} ({tot_a/tot_m*100:.1f}%)")
+    print(f"Desaprobados P50: {tot_d:,} ({tot_d/tot_m*100:.1f}%) [P10={tot_d10:,}, P90={tot_d90:,}, sin_doc={tot_d_sin:,}]")
+    print(f"Retiros P50:      {tot_r:,} ({tot_r/tot_m*100:.1f}%)")
+    print("\nModelos seleccionados por curso:", modelo_cnt)
+    print("\nBacktest <=25-2 -> 26-1 (3 niveles):")
+    print(f"  (esp, curso, secc) n={bt_esp['n_esp_sec_eval']} | %desa MAE {l1['baseline_pct_desa']['mae']*100:.2f}pp -> {l1['nuevo_pct_desa']['mae']*100:.2f}pp | R2 {l1['baseline_pct_desa']['r2']:.4f} -> {l1['nuevo_pct_desa']['r2']:.4f}")
+    print(f"  (esp, curso) ALL   n={bt_esp['n_esp_cur_eval']} | %desa MAE {l2['baseline_pct_desa']['mae']*100:.2f}pp -> {l2['nuevo_pct_desa']['mae']*100:.2f}pp | R2 {l2['baseline_pct_desa']['r2']:.4f} -> {l2['nuevo_pct_desa']['r2']:.4f}")
+    print(f"  (esp, curso) GEN   n={bt_esp['n_esp_cur_generales_eval']} | %desa MAE {l2['generales_baseline_pct_desa']['mae']*100:.2f}pp -> {l2['generales_nuevo_pct_desa']['mae']*100:.2f}pp | R2 {l2['generales_baseline_pct_desa']['r2']:.4f} -> {l2['generales_nuevo_pct_desa']['r2']:.4f}")
+    print(f"  (curso, secc)      n={bt_esp['n_secciones_eval']} | %desa MAE {l3['baseline_pct_desa']['mae']*100:.2f}pp -> {l3['nuevo_pct_desa']['mae']*100:.2f}pp | R2 {l3['baseline_pct_desa']['r2']:.4f} -> {l3['nuevo_pct_desa']['r2']:.4f}")
+    print("\nTotales 26-2 por especialidad:")
+    for e in config.ESPECIALIDADES:
+        sub_e = df_est_esp[df_est_esp["especialidad"] == e]
+        me = int(sub_e["matriculados_est"].sum())
+        ae = int(sub_e["est_aprobados_p50"].sum())
+        de = int(sub_e["est_desaprobados_p50"].sum())
+        re_ = int(sub_e["est_retiros_p50"].sum())
+        print(f"  {e}: mat={me:,}, aprob={ae:,} ({ae/me*100 if me else 0:.1f}%), desa={de:,} ({de/me*100 if me else 0:.1f}%), ret={re_:,}")
 
 
 if __name__ == "__main__":

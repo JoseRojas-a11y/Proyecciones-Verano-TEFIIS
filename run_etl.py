@@ -18,6 +18,7 @@ from src.ingest_dirce import ingest_dirce_actas
 from src.ingest_docentes import ingest_cargas_docentes
 from src.ingest_futuros import ingest_futuros_26_3
 from src.ingest_mallas import build_dim_cursos
+from src.ingest_matricula_pdf_26_2 import ingest_matricula_pdf_26_2
 from src.ingest_planes import ingest_planes_estudio
 from src.ingest_vacantes import ingest_vacantes_y_cargas
 from src.ingest_verano_25_3 import ingest_verano_25_3
@@ -188,13 +189,19 @@ def main() -> None:
     )
     doc_tables = ingest_cargas_docentes(df_actas_sec=df_actas_sec)
     futuros = ingest_futuros_26_3()
+    mat_pdf_res = ingest_matricula_pdf_26_2(df_vac=vac_tables["fact_vacantes_seccion"])
+    mat_pdf_tables = {k: v for k, v in mat_pdf_res["tables"].items() if not v.empty}
+    mat_pdf_qa = mat_pdf_res["qa"]
     df_cd = doc_tables["fact_carga_docentes"]
     df_da = doc_tables["fact_docente_seccion_actas"]
+    df_da_esp = doc_tables["fact_docente_seccion_esp_actas"]
     print(
         f"[4/5] Catálogo `dim_cursos`: {len(dim_cursos):,} cursos | "
         f"Planes PDF: {len(df_planes)} filas ({len(df_equiv)} equiv., {len(df_corr_pl)} corr.) | "
         f"Docentes: {len(df_cd):,} secciones ({df_cd['docente_id'].nunique() if not df_cd.empty else 0} profs), "
-        f"{len(df_da):,} cruces actas | futuros={list(futuros.keys())}"
+        f"{len(df_da):,} cruces actas, {len(df_da_esp):,} cruces esp×secc | "
+        f"Mat. PDF 26-2: {mat_pdf_qa.get('alumnos_unicos', 0):,} alum. ({mat_pdf_qa.get('matriculas_curso_total', 0):,} mat., QA {mat_pdf_qa.get('passed', 0)}/{mat_pdf_qa.get('total_checks', 0)}) | "
+        f"futuros={list(futuros.keys())}"
     )
 
     # 5. Consolidar todas las tablas Silver + Gold
@@ -206,6 +213,7 @@ def main() -> None:
         **vac_tables,
         **verano_tables,
         **doc_tables,
+        **mat_pdf_tables,
         **futuros,
     }
     for name, df in all_silver.items():

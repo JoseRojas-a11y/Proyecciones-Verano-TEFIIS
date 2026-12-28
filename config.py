@@ -38,6 +38,7 @@ FILE_PROY_25_2_I1 = PROYECCIONES_DIR / "proyeccion_2025-2_i1_industrial.xlsx"
 FILE_PROY_25_2_I2 = PROYECCIONES_DIR / "proyeccion_2025-2_i2_sistemas.xlsx"
 FILE_PROY_25_2_I3 = PROYECCIONES_DIR / "proyeccion_2025-2_i3_software.xlsx"
 FILE_PLAN_I4_CSV = PLANES_DIR / "plan_estudios_2026_i4_ia_transcrito.csv"
+FILE_MATRICULA_PDF_26_2 = FUTUROS_DIR / "INFORME DE MATRICULA CURSO-SECCIÓN 2026-II.pdf"
 
 # Parámetros operativos (ajustables para escenarios 26-3)
 TARGET_PERIODO = "26-3"
@@ -45,6 +46,14 @@ BASE_PERIODO = "26-2"
 MAX_CURSOS_VERANO = 2
 MIN_ALUMNOS_ABRIR = 15
 CAP_SECCION_DEFAULT = 40
+
+# Desagregación por especialidad y cohortes proyectadas para habilitados 26-2 / 27-1
+ESPECIALIDADES = ("I1", "I2", "I3", "I4")
+COHORTE_INGRESANTES_DEFAULT: dict[str, dict[str, int]] = {
+    "-1": {"I1": 74, "I2": 80, "I3": 48, "I4": 30},  # ciclo impar (ej. 27-1)
+    "-2": {"I1": 65, "I2": 68, "I3": 36, "I4": 30},  # ciclo par (ej. 26-2)
+}
+VERANO_TASA_APROB_DEFAULT = 0.68  # tasa esperada de aprobación en verano 26-3 hacia 27-1
 
 # Parámetros del modelo de efecto docente (Two-Way Fixed Effects Huber-IRLS Ridge — Opción A)
 DOCENTE_TWOWAY_LAM_CURSO = 1.0         # penalización leve en alpha_c (no encoger cursos difíciles)
@@ -76,6 +85,14 @@ CURSO_DIFICULTAD_UMBRALES = {
     "CURSO_MODERADO": 0.10,      # [10%, 22%)
     # < 10% -> CURSO_ACCESIBLE
 }
+
+# Parámetros del modelado por carrera × sección y selector individualizado por curso
+ESP_DELTA_LAM_GLOBAL = 150.0           # shrinkage Empirical Bayes para efecto global de carrera δ_e
+ESP_DELTA_LAM_CURSO = 140.0            # shrinkage Empirical Bayes para diferencial intra-sección δ_{e,c}
+ESP_DELTA_CLIP = 0.06                  # cota máxima ±6 pp para δ_{e,c}
+ESP_SECTION_SHARE_DECAY = 0.50         # decaimiento por recencia para composición (codcur, seccion) -> I1..I4
+MODELO_CURSO_CV_MARGIN = 0.010         # margen mínimo de mejora MAE CV (1.0 pp) para M3/M4 sobre ancla M2/M5
+CURSO_EQUIV_HIST_MAP_I3 = {"SI405": ["SW401"]}  # herencia directa de historia I3 por CND-002
 
 # Mapeo de arquetipos por curso (basado en análisis empírico 24-3 y 25-3)
 ARQUETIPO_CURSO = {

@@ -253,6 +253,106 @@ def docente_name_signature(name_norm: str) -> str:
     return " ".join(tokens[:3])
 
 
+def allocate_int_by_shares(
+    total: int,
+    shares: dict[str, float],
+    keys: tuple[str, ...] = ("I1", "I2", "I3", "I4"),
+) -> dict[str, int]:
+    """Reparte un entero `total >= 0` según `shares` usando resto mayor (largest-remainder)."""
+    t = int(round(total))
+    if t <= 0:
+        return {k: 0 for k in keys}
+    clean = {k: max(0.0, float(shares.get(k, 0.0) or 0.0)) for k in keys}
+    s = sum(clean.values())
+    if s <= 0.0:
+        clean = {k: 1.0 for k in keys}
+        s = float(len(keys))
+    exact = {k: t * clean[k] / s for k in keys}
+    floors = {k: int(np.floor(exact[k])) for k in keys}
+    rem = t - sum(floors.values())
+    if rem > 0:
+        order = sorted(keys, key=lambda k: (-(exact[k] - floors[k]), -clean[k], k))
+        for k in order[:rem]:
+            floors[k] += 1
+    return floors
+
+
+def infer_course_specialty_shares(
+    codcur: str,
+    hist_shares: dict[str, float],
+    planes_df: pd.DataFrame,
+    pop_weights: dict[str, float],
+    max_ciclo_by_esp: dict[str, int] | None = None,
+    inject_esp_counts: dict[str, float] | None = None,
+    total_mat: float | None = None,
+    keys: tuple[str, ...] = ("I1", "I2", "I3", "I4"),
+) -> dict[str, float]:
+    """Resuelve proporciones (I1..I4) sin nulos sumando 1.0 para un curso."""
+    max_ciclo_by_esp = max_ciclo_by_esp or {}
+    clean_hist = {
+        k: (0.0 if (hist_shares.get(k) is None or np.isnan(float(hist_shares.get(k, 0.0)))) else max(0.0, float(hist_shares[k])))
+        for k in keys
+    }
+    h_sum = sum(clean_hist.values())
+
+    if h_sum > 0.0:
+        sh = {k: clean_hist[k] / h_sum for k in keys}
+        # Inyección opcional (ej. cohorte I4 entrando a 2do ciclo en 26-2 cuando en 26-1 era 0)
+        if inject_esp_counts and total_mat and total_mat > 0:
+            inj_total = 0.0
+            inj_shares: dict[str, float] = {}
+            for k, cnt in inject_esp_counts.items():
+                if k in sh and sh[k] == 0.0 and cnt > 0:
+                    frac = min(0.40, float(cnt) / float(total_mat))
+                    inj_shares[k] = frac
+                    inj_total += frac
+            if 0.0 < inj_total < 1.0:
+                rem_scale = (1.0 - inj_total) / max(1e-9, sum(v for kk, v in sh.items() if kk not in inj_shares))
+                sh = {
+                    kk: (inj_shares[kk] if kk in inj_shares else v * rem_scale)
+                    for kk, v in sh.items()
+                }
+        s2 = sum(sh.values())
+        return {k: (sh[k] / s2 if s2 > 0 else 1.0 / len(keys)) for k in keys}
+
+    # Prioridad 2: especialidades en dim_planes_estudio respetando max_ciclo_by_esp
+    if planes_df is not None and not planes_df.empty:
+        sub = planes_df[planes_df["codcur"] == codcur]
+        valid_esps: list[str] = []
+        for _, pr in sub.iterrows():
+            esp = str(pr["especialidad"])
+            if esp not in keys:
+                continue
+            max_c = max_ciclo_by_esp.get(esp)
+            ciclo_val = pr.get("ciclo")
+            if max_c is not None:
+                if pd.isna(ciclo_val) or float(ciclo_val) > max_c:
+                    continue
+            valid_esps.append(esp)
+        if valid_esps:
+            w_map = {k: (float(pop_weights.get(k, 1.0)) if k in valid_esps else 0.0) for k in keys}
+            ws = sum(w_map.values())
+            if ws > 0:
+                return {k: w_map[k] / ws for k in keys}
+
+    # Prioridad 3: fallback por prefijo de código
+    m_pref = re.match(r"^([A-Z]+)", str(codcur).upper())
+    pref = m_pref.group(1) if m_pref else ""
+    if pref == "SW":
+        return {k: (1.0 if k == "I3" else 0.0) for k in keys}
+    if pref == "IA":
+        return {k: (1.0 if k == "I4" else 0.0) for k in keys}
+    if pref in {"PA", "TE", "GE", "GP"}:
+        return {k: (1.0 if k == "I1" else 0.0) for k in keys}
+    if pref in {"SI", "ST", "EE"}:
+        return {k: (1.0 if k == "I2" else 0.0) for k in keys}
+
+    # General: proporcional a población (excluyendo especialidades acotadas a ciclo inicial si no aplica)
+    w_map = {k: float(pop_weights.get(k, 1.0)) for k in keys}
+    ws = sum(w_map.values())
+    return {k: w_map[k] / ws for k in keys}
+
+
 def save_table(df: pd.DataFrame, name: str, out_dir: Path = config.SILVER_DIR) -> tuple[Path, Path]:
     """Guarda un DataFrame limpio en Parquet (rápido/tipado) y CSV UTF-8-SIG (inspección)."""
     out_dir.mkdir(parents=True, exist_ok=True)

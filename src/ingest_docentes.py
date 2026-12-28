@@ -1,10 +1,12 @@
 """Ingesta unificada de cargas horarias (`data/raw/cargas_horarias/`) y resolución de identidad docente.
 
-Produce dos tablas limpias:
+Produce tres tablas limpias:
 - `fact_carga_docentes`: granularidad `(periodo, codcur, seccion)` con `docente_id`,
   `docente_canonico`, `dni`, `es_placeholder`, `es_codocencia`, `n_docentes_seccion`.
 - `fact_docente_seccion_actas`: cruce de `fact_carga_docentes` con `fact_actas_seccion`
   agregado a `(periodo, codcur, seccion)` para entrenar el efecto profesor.
+- `fact_docente_seccion_esp_actas`: cruce granular `(periodo, especialidad, codcur, seccion)`
+  para modelado por carrera considerando la sección y el docente exactos.
 """
 
 from __future__ import annotations
@@ -266,6 +268,7 @@ def ingest_cargas_docentes(
         return {
             "fact_carga_docentes": pd.DataFrame(),
             "fact_docente_seccion_actas": pd.DataFrame(),
+            "fact_docente_seccion_esp_actas": pd.DataFrame(),
         }
 
     # Agrupar archivos por periodo (busca recursivamente en subcarpetas por periodo)
@@ -297,8 +300,9 @@ def ingest_cargas_docentes(
     df_sec_raw = _select_primary_per_section(all_blocks)
     df_carga = _resolve_identities(df_sec_raw)
 
-    # Cruzar con actas agregadas por (periodo, codcur, seccion)
+    # Cruzar con actas agregadas por (periodo, codcur, seccion) y por especialidad (periodo, especialidad, codcur, seccion)
     df_joined = pd.DataFrame()
+    df_joined_esp = pd.DataFrame()
     if df_actas_sec is not None and not df_actas_sec.empty:
         # Excluir filas consolidadas salvo periodos sin detalle (24-3)
         periodos_detalle = set(df_actas_sec.loc[~df_actas_sec["es_consolidado"], "periodo"].unique())
@@ -332,7 +336,65 @@ def ingest_cargas_docentes(
         )
         df_joined = df_joined.sort_values(["periodo_ord", "codcur", "seccion"]).reset_index(drop=True)
 
+        # Tabla granular por especialidad (solo filas no consolidadas con I1..I4)
+        esps_valid = set(config.ESPECIALIDADES)
+        a_esp_filt = df_actas_sec.loc[
+            (~df_actas_sec["es_consolidado"])
+            & (df_actas_sec["matriculados"] > 0)
+            & (df_actas_sec["especialidad"].isin(esps_valid))
+        ].copy()
+        if not a_esp_filt.empty:
+            a_esp = (
+                a_esp_filt.groupby(
+                    ["periodo", "periodo_ord", "es_verano", "especialidad", "codcur", "seccion"],
+                    as_index=False,
+                )
+                .agg(
+                    nombre_curso=("nombre_curso", "first"),
+                    matriculados=("matriculados", "sum"),
+                    aprobados=("aprobados", "sum"),
+                    desaprobados=("desaprobados_real", "sum"),
+                    retiros_total=("retiros_total", lambda s: s.sum(min_count=1)),
+                )
+            )
+            a_esp["pct_aprob_esp_sec"] = (a_esp["aprobados"] / a_esp["matriculados"]).round(6)
+            a_esp["pct_desa_esp_sec"] = (a_esp["desaprobados"] / a_esp["matriculados"]).round(6)
+            a_esp["pct_retiro_esp_sec"] = (a_esp["retiros_total"] / a_esp["matriculados"]).round(6)
+
+            sec_ctx = (
+                a_esp.groupby(["periodo", "codcur", "seccion"], as_index=False)
+                .agg(
+                    mat_seccion=("matriculados", "sum"),
+                    desa_seccion=("desaprobados", "sum"),
+                    n_esp_en_seccion=("especialidad", "nunique"),
+                )
+            )
+            sec_ctx["pct_desa_sec"] = (sec_ctx["desa_seccion"] / sec_ctx["mat_seccion"]).round(6)
+            a_esp = a_esp.merge(
+                sec_ctx[["periodo", "codcur", "seccion", "mat_seccion", "pct_desa_sec", "n_esp_en_seccion"]],
+                on=["periodo", "codcur", "seccion"],
+                how="left",
+            )
+            a_esp["share_esp_en_seccion"] = (a_esp["matriculados"] / a_esp["mat_seccion"]).round(6)
+
+            df_joined_esp = df_carga.merge(
+                a_esp[
+                    [
+                        "periodo", "especialidad", "codcur", "seccion", "nombre_curso",
+                        "matriculados", "aprobados", "desaprobados", "retiros_total",
+                        "pct_aprob_esp_sec", "pct_desa_esp_sec", "pct_retiro_esp_sec",
+                        "mat_seccion", "pct_desa_sec", "n_esp_en_seccion", "share_esp_en_seccion",
+                    ]
+                ],
+                on=["periodo", "codcur", "seccion"],
+                how="inner",
+            )
+            df_joined_esp = df_joined_esp.sort_values(
+                ["periodo_ord", "codcur", "seccion", "especialidad"]
+            ).reset_index(drop=True)
+
     return {
         "fact_carga_docentes": df_carga,
         "fact_docente_seccion_actas": df_joined,
+        "fact_docente_seccion_esp_actas": df_joined_esp,
     }

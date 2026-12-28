@@ -20,10 +20,13 @@ Coloca aquí los archivos nuevos conforme se reciban y vuelve a ejecutar `uv run
 ## Comandos de actualización
 
 ```powershell
-# Re-procesar toda la capa Silver, Gold y validar QA (actualmente 20/20 PASS)
+# Extraer y validar matrícula real por carrera 2026-II (PDF -> 8/8 checks, sin PII)
+uv run python extract_matricula_26_2.py
+
+# Re-procesar toda la capa Silver, Gold y validar QA (actualmente 23/23 PASS)
 uv run python run_etl.py
 
-# Re-calcular clasificación docente, GBDT residual y estimación 26-2
+# Re-calcular clasificación docente, GBDT residual y estimación 26-2 (con matrícula real PDF)
 uv run python estimate_actas_26_2.py
 
 # Re-validar el backtest temporal de Verano 25-3 (outputs/backtest_25_3/)
